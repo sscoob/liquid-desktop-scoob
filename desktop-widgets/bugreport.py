@@ -1,5 +1,4 @@
-"""«Сообщить о баге» (кнопка в окне настроек): открывает Telegram-канал проекта. Буфер обмена не трогает.
-«Сообщить об ошибке» (меню в трее): архив с журналами на рабочий стол + канал в Telegram (report_zip, внизу).
+"""Bug reports for the fork open GitHub Issues. The optional diagnostic ZIP stays local.
 «Сообщить на GitHub» (меню в трее): открывает в браузере новый issue на GitHub с уже заполненным текстом —
 версия, Windows, язык, включённые виджеты и последняя ошибка из журналов виджетов и острова.
 Ничего не отправляется само: человек видит текст, дописывает, что случилось, и сам нажимает Submit.
@@ -13,8 +12,7 @@ import urllib.parse
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices
 
-REPO = "Hirtou/liquid-desktop"
-TELEGRAM = "https://t.me/Liquid_Desktop"
+REPO = "sscoob/liquid-desktop-scoob"
 BOOSTY = "https://boosty.to/liquiddesktop"  # «Поддержать автора»
 HERE = os.path.dirname(os.path.abspath(__file__))
 PARENT = os.path.dirname(HERE)
@@ -29,9 +27,9 @@ LOGS = [("widgets", os.path.join(HERE, "widgets.log")),
 def version():
     try:
         with open(os.path.join(PARENT, "version.json"), encoding="utf-8-sig") as f:
-            return "build " + str(json.load(f)["build"])
-    except (OSError, ValueError, KeyError):
-        return "from source"
+            return "0.1.0 build " + str(json.load(f)["build"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return "0.1.0 from source"
 
 
 def windows():
@@ -136,15 +134,13 @@ def support():
     QDesktopServices.openUrl(QUrl(BOOSTY))
 
 
-def report_telegram():
-    """Открыть канал в Telegram. В буфер ничего не кладём — у человека там может быть своё."""
-    QDesktopServices.openUrl(QUrl(TELEGRAM))
+def open_issue():
+    QDesktopServices.openUrl(QUrl(f"https://github.com/{REPO}/issues/new"))
 
 
 # ---- «Сообщить об ошибке» одним кликом: архив на рабочий стол ----
 # Человек из TikTok не заводит аккаунт на GitHub ради issue, а журналы руками не найдёт. Поэтому: архив с журналами
 # виджетов и острова, сведениями о компьютере и настройками — на рабочий стол, папка открывается с выделенным файлом,
-# открывается Telegram-канал: «отправь файл в комменты». Ничего не отправляется само.
 # Личного в архиве нет: журналы — через sanitize(); из настроек — только раздел app, настройки острова и у каждого
 # виджета включён ли он, где стоит и какой вид. Текст заметок, дела, город, фото, папки, ключи — не берутся.
 SAFE_KEYS = {"visible", "x", "y", "theme", "shape", "scale", "on_top"}
@@ -157,6 +153,8 @@ def _safe_config(path, whole=False):
             cfg = json.load(f)
     except (OSError, ValueError):
         return None
+    if not isinstance(cfg, dict):
+        return None
     if whole:  # настройки острова — только флажки и числа
         return {k: v for k, v in cfg.items() if isinstance(v, (bool, int, float)) or k in ("look", "lang", "hotkey")}
     out = {}
@@ -164,7 +162,8 @@ def _safe_config(path, whole=False):
         if not isinstance(v, dict):
             continue
         if k == "app":
-            out[k] = v
+            out[k] = {key: value for key, value in v.items()
+                      if isinstance(value, (bool, int, float)) or key in ("skin", "theme", "lang")}
         else:
             part = {kk: vv for kk, vv in v.items() if kk in SAFE_KEYS}
             if part:
@@ -265,9 +264,11 @@ def report_zip(tray=None):
             tray.showMessage(tr("Не удалось собрать отчёт"), str(err))
         report()  # хоть issue на GitHub
         return
-    subprocess.Popen(["explorer", "/select,", path])
-    report_telegram()
+    try:
+        subprocess.Popen(["explorer", "/select,", path])
+    except OSError:
+        pass
+    open_issue()
     if tray is not None:
         tray.showMessage(tr("Отчёт об ошибке готов"),
-                         tr("Файл {} на рабочем столе. Отправь его в комментарии Telegram-канала "
-                            "и напиши, что случилось.").format(os.path.basename(path)))
+                         tr("Файл {} на рабочем столе. Проверь его перед публикацией на GitHub.").format(os.path.basename(path)))

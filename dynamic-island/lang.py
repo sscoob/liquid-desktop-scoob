@@ -1,9 +1,4 @@
-"""Язык острова: русский (как написано в коде) или перевод — lang_<код>.json рядом (en, uk, es).
-
-Свой выбор — в настройках острова («Язык»), хранится в config.json острова -> "lang"; не выбран — как у виджетов
-(их config.json -> app.lang). Читается один раз при запуске, поэтому смена языка = перезапуск острова.
-tr("Текст") -> перевод или сам текст. Шаблоны: tr("Фокус · {}").format(режим).
-"""
+"""Shared translations. The island can override the widgets' language."""
 import json
 import os
 
@@ -25,7 +20,8 @@ LANGS = (("ru", "Русский"), ("en", "English"), ("uk", "Українськ
 def _load(path):
     try:
         with open(path, encoding="utf-8-sig") as f:
-            return json.load(f)
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -45,12 +41,24 @@ def system_lang():
     return "ru" if primary in (0x19, 0x23, 0x3F, 0x40, 0x43, 0x28) else "en"
 
 
+def choose_language(*codes):
+    for code in codes:
+        if isinstance(code, str) and code in dict(LANGS):
+            return code
+    return system_lang()
+
+
 def _read_lang():
     own = _load(os.path.join(ROOT, "config.json"))
-    if own.get("lang"):
-        return own["lang"]
-    widgets_dir = own.get("widgets_dir") or find_widgets_dir()
-    return _load(os.path.join(widgets_dir, "config.json")).get("app", {}).get("lang") or system_lang()
+    override = None
+    if os.path.isfile(os.path.join(ROOT, "island.py")):
+        override = own.get("lang")
+        folder = own.get("widgets_dir")
+        if not isinstance(folder, str) or not folder:
+            folder = find_widgets_dir()
+        own = _load(os.path.join(folder, "config.json"))
+    app = own.get("app")
+    return choose_language(override, app.get("lang") if isinstance(app, dict) else None)
 
 
 LANG = _read_lang()

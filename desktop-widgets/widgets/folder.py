@@ -914,6 +914,8 @@ class FolderView(QWidget):
     «поверх всех / под окна» и переснимали стекло по три раза, и при открытии папки мигало всё. Поэтому
     клики мимо и Esc ловим сами (опрос мыши и клавиши), а в снимки стекла соседей окно не попадает."""
 
+    widget_overlay = True
+
     def __init__(self, folder):
         super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.NoDropShadowWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -967,8 +969,7 @@ class FolderView(QWidget):
         try:
             u32 = ctypes.windll.user32
             u32.SetWindowLongW(hwnd, -20, u32.GetWindowLongW(hwnd, -20) | 0x08000000)  # WS_EX_NOACTIVATE
-            import glass
-            glass.exclude_from_capture(hwnd)  # соседние виджеты не снимают папку себе в стекло
+            activity.set_capture(hwnd)
         except Exception as err:
             applog.error("folder.view", err)
         self.anim.start()

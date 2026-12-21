@@ -45,9 +45,9 @@ def island_dir():
     return None
 
 
-ISLAND_SERVER = "DynamicIsland-Fluid"  # окно-сервер острова (его main.py)
+ISLAND_SERVER = "LiquidDesktopScoob-Island"  # окно-сервер острова (его main.py)
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-RUN_NAME = "DynamicIsland"
+RUN_NAME = "LiquidDesktopScoobIsland"
 
 
 def island_running():
@@ -213,10 +213,7 @@ class IslandPage(QWidget):
         self.streams = Switch()
         self.streams.toggled.connect(lambda on: self.put("on_streams", bool(on)))
         row = self.add_row(grid, row, tr("Видно в стримах"), self.streams,
-                           tr("Обычно остров прячется от снимков экрана — так живой акрил видит, что под ним;\n"
-                              "при PrtSc и Win+Shift+S он показывается сам.\n"
-                              "Включи, чтобы остров было видно в демонстрации экрана Discord, OBS и записи экрана.\n"
-                              "Тогда стекло берётся из окна под островом (обновляется чуть реже)."))
+                           tr("Остров виден при показе всего экрана. Стекло использует окно под островом или обои."))
         lay.addWidget(card)
 
         # ---- стекло
@@ -360,7 +357,7 @@ class IslandPage(QWidget):
         if data.get("follow_widgets", True):
             app = config.section("app")
             return {k: app.get(k, v) for k, v in LOOK_DEFAULT.items()}
-        own = data.get("look") or {}
+        own = data.get("look") if isinstance(data.get("look"), dict) else {}
         return {k: own.get(k, v) for k, v in LOOK_DEFAULT.items()}
 
     def load(self):
@@ -377,7 +374,7 @@ class IslandPage(QWidget):
                 self.font.setValue(fs)
             self.font_value.setText(f"{fs}%")
             self.lang.set_quiet(data.get("lang") or "auto")
-            self.streams.set_quiet(bool(data.get("on_streams", False)))
+            self.streams.set_quiet(bool(data.get("on_streams", True)))
             self.follow.set_quiet(follow)
             self.acrylic.set_quiet(bool(look["acrylic"]))
             for key, (slider, value, unit) in self.sliders.items():

@@ -20,6 +20,9 @@ user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
 user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.c_void_p]
 user32.SetWindowDisplayAffinity.argtypes = [wt.HWND, wt.DWORD]
 user32.GetWindowDisplayAffinity.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+user32.FindWindowW.restype = wt.HWND
+user32.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
+user32.IsHungAppWindow.argtypes = [wt.HWND]
 user32.GetForegroundWindow.restype = wt.HWND
 user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
 gdi32.CreateCompatibleDC.restype = wt.HDC
@@ -52,16 +55,7 @@ class _MONITORINFO(ctypes.Structure):
 
 
 def exclude_from_capture(hwnd):
-    """Окно не попадает в снимки экрана — значит, можно снимать то, что под ним. -> получилось ли
-    (на Windows 10 до версии 2004 такого нет; сразу после входа в систему бывает, что не с первого раза)."""
-    user32.SetWindowDisplayAffinity(hwnd, 0x11)  # WDA_EXCLUDEFROMCAPTURE
-    return excluded(hwnd)
-
-
-def excluded(hwnd):
-    """Окна точно нет в снимках экрана?"""
-    mode = wt.DWORD(0)
-    return bool(user32.GetWindowDisplayAffinity(hwnd, ctypes.byref(mode))) and mode.value == 0x11
+    return bool(user32.SetWindowDisplayAffinity(hwnd, 0x11))
 
 
 def refresh_timezone():
@@ -77,28 +71,6 @@ def include_in_capture(hwnd):
 
 
 # ---------- снимок и размытие ----------
-
-def grab_small(x, y, w, h, sw, sh):
-    """Кусок экрана (физ. пиксели) -> уменьшенный до sw×sh RGB-массив (сглаженно, силами Qt)."""
-    sdc = user32.GetDC(None)
-    mdc = gdi32.CreateCompatibleDC(sdc)
-    bmi = _BMI(ctypes.sizeof(_BMI), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
-    bits = ctypes.c_void_p()
-    bmp = gdi32.CreateDIBSection(mdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
-    old = gdi32.SelectObject(mdc, bmp)
-    try:
-        gdi32.BitBlt(mdc, 0, 0, w, h, sdc, x, y, 0x00CC0020)  # SRCCOPY
-        buf = np.ctypeslib.as_array(ctypes.cast(bits, ctypes.POINTER(ctypes.c_uint8)), (h, w * 4))
-        img = QImage(buf.data, w, h, w * 4, QImage.Format_RGB32)  # память снимка жива, пока Qt её читает
-        img = img.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).convertToFormat(QImage.Format_RGB888)
-        out = np.frombuffer(img.constBits(), np.uint8, img.sizeInBytes())
-        return out.reshape(sh, img.bytesPerLine())[:, :sw * 3].reshape(sh, sw, 3).copy()
-    finally:
-        gdi32.SelectObject(mdc, old)
-        gdi32.DeleteObject(bmp)
-        gdi32.DeleteDC(mdc)
-        user32.ReleaseDC(None, sdc)
-
 
 _WALL = {"key": None, "img": None}
 
@@ -166,6 +138,8 @@ def _wpe_small(x, y, w, h, sw, sh):
     bmp = gdi32.CreateDIBSection(mdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
     old = gdi32.SelectObject(mdc, bmp)
     try:
+        if not (mdc and bmp and old and bits.value):
+            return None
         if not gdi32.BitBlt(mdc, 0, 0, gw, gh, wdc, x0 - l, y0 - t, 0x00CC0020):
             return None
         buf = np.ctypeslib.as_array(ctypes.cast(bits, ctypes.POINTER(ctypes.c_uint8)), (gh, gw * 4))
@@ -211,10 +185,6 @@ def _windows_under(x, y, limit=4):
         user32.GetClassNameW(hw, cls, 64)
         if cls.value in _SKIP_UNDER:
             return False  # дошли до рабочего стола
-        if cls.value == "ApplicationFrameWindow":
-            # рамка приложений из Магазина («Параметры», «Калькулятор»): PrintWindow даёт ровную заливку без
-            # содержимого — рисует его окно ниже (Windows.UI.Core.CoreWindow), его и берём
-            return True
         found.append((hw, (r.left, r.top, r.right, r.bottom)))
         return len(found) < limit
     user32.EnumWindows(each, 0)
@@ -225,7 +195,10 @@ def _print_small(hw, rect, x, y, w, h, sw, sh):
     """Кусок окна hw (PrintWindow: окно само рисует себя, нас в этой картинке нет) -> sw×sh RGB или None."""
     l, t, r, b = rect
     ww, wh = r - l, b - t
-    if ww <= 0 or wh <= 0:
+    if ww <= 0 or wh <= 0 or ww * wh > 32_000_000 or user32.IsHungAppWindow(hw):
+        return None
+    affinity = wt.DWORD()
+    if user32.GetWindowDisplayAffinity(hw, ctypes.byref(affinity)) and affinity.value:
         return None
     sdc = user32.GetDC(None)
     mdc = gdi32.CreateCompatibleDC(sdc)
@@ -234,6 +207,8 @@ def _print_small(hw, rect, x, y, w, h, sw, sh):
     bmp = gdi32.CreateDIBSection(mdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
     old = gdi32.SelectObject(mdc, bmp)
     try:
+        if not (sdc and mdc and bmp and old and bits.value):
+            return None
         if not user32.PrintWindow(hw, mdc, 2):  # PW_RENDERFULLCONTENT — и окна на DirectX/Chromium
             return None
         x0, y0 = max(0, x - l), max(0, y - t)
@@ -284,7 +259,7 @@ def _desk_small(x, y, w, h, sw, sh):
         bmp = gdi32.CreateDIBSection(mdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
         old = gdi32.SelectObject(mdc, bmp)
         try:
-            ok = user32.PrintWindow(prog, mdc, 2)
+            ok = sdc and mdc and bmp and old and bits.value and user32.PrintWindow(prog, mdc, 2)
             arr = np.ctypeslib.as_array(ctypes.cast(bits, ctypes.POINTER(ctypes.c_uint8)), (wh, ww, 4)).copy() if ok else None
         finally:
             gdi32.SelectObject(mdc, old)
@@ -313,19 +288,18 @@ def _desk_small(x, y, w, h, sw, sh):
 def under_small(x, y, w, h, sw, sh):
     """«Видно в стримах»: что под островом, не снимая экран (на экране мы видны — сняли бы себя).
     Под островом окно — оно само рисует себя в картинку (PrintWindow); рабочий стол — кадр живых обоев или обои."""
-    # Не всякое окно умеет нарисовать себя: рамка приложений из Магазина («Параметры» — ApplicationFrameHost)
-    # отдаёт ровную заливку, без содержимого. Такое пропускаем — следующее окно (их CoreWindow) рисует как надо
     # окно ищем у нижнего края капсулы (капсула — верх окна острова, от ~4% до ~22% его высоты), а не под
     # серединой окна острова: окно, подъехавшее к острову снизу, иначе считалось «под ним» — и его тёмный
     # верхний край растягивался на всё стекло (капсула чернела, 05.12.2026). У нижнего края — чтобы окно,
     # закрывшее капсулу хотя бы наполовину, уже попадало в стекло (выше его края — обои, см. маску ниже)
-    for hw, rect in _windows_under(x + w // 2, y + max(1, h * 20 // 100)):
+    # Only the top window. A failed/black capture must never expose a window behind it.
+    for hw, rect in _windows_under(x + w // 2, y + max(1, h * 20 // 100), limit=1):
         try:
             res = _print_small(hw, rect, x, y, w, h, sw, sh)
         except Exception:
             res = None
         got, cov = res if res is not None else (None, None)
-        if got is not None and (float(got.std()) >= 1.5 or float(got.mean()) > 1.0):
+        if got is not None and int(got.max()) >= 6:
             if cov == (0, 0, w, h):
                 return got
             # окно закрывает остров не целиком — за его краем обои, а не растянутый край окна
@@ -334,7 +308,6 @@ def under_small(x, y, w, h, sw, sh):
             ys = (np.arange(sh) + 0.5) * h / sh
             inside = ((ys >= cov[1]) & (ys < cov[3]))[:, None] & ((xs >= cov[0]) & (xs < cov[2]))[None, :]
             return np.where(inside[..., None], got, base)
-        # совсем чёрное и ровное — окно себя не нарисовало, пробуем следующее
     return wallpaper_small(x, y, w, h, sw, sh)
 
 
@@ -347,7 +320,7 @@ def wallpaper_small(x, y, w, h, sw, sh):
         # обои-сцена на DirectX: с DC окна Wallpaper Engine кадр чёрный (остров был чёрной капсулой, 03.12.2026).
         # Окно рабочего стола целиком (PrintWindow) рисует и её — кадр оттуда, не чаще 10 раз в секунду
         live = _desk_small(x, y, w, h, sw, sh)
-    if live is not None:
+    if live is not None and int(live.max()) >= 6:
         return live
     buf = ctypes.create_unicode_buffer(520)
     user32.SystemParametersInfoW(0x73, 520, buf, 0)  # SPI_GETDESKWALLPAPER
@@ -394,14 +367,14 @@ def blur(a, r):
 TO_LIGHT, TO_DARK = 0.40, 0.34  # авто-тема: фон светлее — светлая, темнее — тёмная (между — как была)
 
 
-def frosted(x, y, w, h, radius=2, haze=50, theme="dark", prev_dark=True, wallpaper=False):
+def frosted(x, y, w, h, radius=2, haze=50, theme="dark", prev_dark=True):
     """Что под окном острова -> (готовое стекло, яркость фона 0..1). Фоновый поток.
     Маленькая картинка (её растягивает painter); radius — размытие в уменьшенной копии.
     Цвет считается ровно как у стекла виджетов (их glass.render): та же насыщенность, то же притемнение
     и та же дымка по «замутнению» — чтобы остров с настройкой «как у виджетов» и выглядел как виджеты.
     Раньше дымку клал сам остров, своей формулой (не меньше 45% тёмного), и был заметно темнее виджетов."""
-    take = under_small if wallpaper else grab_small  # «видно в стримах»: окно под островом / обои, не экран
-    small = take(x, y, w, h, max(8, w // 6), max(4, h // 6)).astype(np.float32) / 255
+    # Print a foreign window or use wallpaper. The island never samples its own pixels.
+    small = under_small(x, y, w, h, max(8, w // 6), max(4, h // 6)).astype(np.float32) / 255
     if radius > 0:  # дробный радиус (шкала ползунка — island.blur_radius): смесь двух соседних целых
         lo = int(radius)
         f = radius - lo
@@ -465,7 +438,9 @@ def window_rect(hwnd):
     return (r.left, r.top, r.right, r.bottom), (m.left, m.top, m.right, m.bottom)
 
 
-SHELL = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+SHELL = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow",
+         "TopLevelWindowForOverflowXamlIsland", "XamlExplorerHostIslandWindow", "Windows.UI.Core.CoreWindow",
+         "ForegroundStaging", "MultitaskingViewFrame", "CEF-OSC-WIDGET", "SteamOverlayWindow"}
 
 
 # «Видно в стримах» — «Только пока открыт OBS»: программы для стримов и записи экрана
@@ -495,7 +470,10 @@ def fullscreen_monitor():
         return None
     buf = ctypes.create_unicode_buffer(256)
     user32.GetClassNameW(hwnd, buf, 256)
-    if buf.value in SHELL:
+    if buf.value in SHELL or not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+        return None
+    ex = user32.GetWindowLongW(hwnd, -20)
+    if ex & 0x80000 and ex & (0x08000000 | 0x80 | 0x20):  # layered overlay, e.g. Discord
         return None
     if user32.IsZoomed(hwnd) and user32.GetWindowLongW(hwnd, -16) & 0x00C00000:
         # развёрнутое окно с заголовком — не игра: при панели задач в автоскрытии оно ровно во весь монитор,

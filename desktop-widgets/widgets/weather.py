@@ -204,7 +204,7 @@ SOURCES = {"auto": tr("Open-Meteo + метеостанция"), "model": tr("Ope
            "metno": "MET Norway (yr.no)", "yandex": tr("Яндекс Погода"), "owm": "OpenWeatherMap"}
 KEYS = {"yandex": "yandex_key", "owm": "owm_key"}  # каким сайтам нужен свой ключ и где он в настройках
 # MET Norway требует, чтобы программа называла себя (без этого отвечает 403); личных данных тут нет
-METNO_AGENT = "LiquidDesktopWidgets/1.0 github.com/Hirtou/liquid-desktop"
+METNO_AGENT = "LiquidDesktopWidgets/0.1.0 github.com/sscoob/liquid-desktop-scoob"
 
 
 def current_source(cfg):

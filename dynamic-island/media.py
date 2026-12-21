@@ -251,10 +251,15 @@ class Media(QObject):
             return None
         from winrt.windows.storage.streams import Buffer, InputStreamOptions
         stream = await thumb.open_read_async()
-        buf = Buffer(stream.size)
-        await stream.read_async(buf, stream.size, InputStreamOptions.READ_AHEAD)
-        img = QImage.fromData(bytes(memoryview(buf))[:buf.length])
-        return None if img.isNull() else img
+        try:
+            size = stream.size
+            if not 0 < size <= 16 * 1024 * 1024:
+                return None
+            buf = await stream.read_async(Buffer(size), size, InputStreamOptions.READ_AHEAD)
+            img = QImage.fromData(bytes(memoryview(buf))[:buf.length])
+            return None if img.isNull() else img
+        finally:
+            stream.close()
 
     def command(self, name, value=None):
         """play / next / prev / shuffle / repeat / seek — из окна; выполняется в фоновом потоке."""

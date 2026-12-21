@@ -1,7 +1,7 @@
 """Снег (10.12.2026; с любой темой — отдельный переключатель в «Темах»).
 
 Падающий снег — Rust-модуль liquid_snow (rust_snow/): окно на главный монитор, кадр рисует видеокарта
-(Direct2D + DirectComposition), клики насквозь, в снимки не попадает. Первая версия на Qt копировала 8 МБ
+(Direct2D + DirectComposition), клики насквозь. Первая версия на Qt копировала 8 МБ
 на кадр (UpdateLayeredWindow): виджеты +90% ядра, DWM ~90% — её убрали. Падает, только когда стол виден.
 
 На верхнем крае виджетов со временем наметает сугроб (snow_level, рисует core._snowcap). Тащишь виджет — с него
@@ -31,6 +31,8 @@ def enabled():
 class Crumble(QWidget):
     """Комки снега, слетающие с виджета: окно чуть шире карточки и вниз от неё, клики насквозь, само закрывается."""
 
+    widget_overlay = True
+
     def __init__(self, w, lvl):
         super().__init__(None, Qt.FramelessWindowHint | Qt.Tool | Qt.WindowTransparentForInput
                          | Qt.WindowDoesNotAcceptFocus)
@@ -54,7 +56,7 @@ class Crumble(QWidget):
         self.timer.start()
         self.show()
         hwnd = int(self.winId())
-        glass.exclude_from_capture(hwnd)  # стекло виджетов не пересчитывается из-за комков
+        activity.set_capture(hwnd)
         above = glass.above_desktop(hwnd)  # не поверх окон — как виджеты
         if above != -1:
             glass.user32.SetWindowPos(hwnd, glass.wt.HWND(above), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
@@ -101,6 +103,7 @@ class Snow(QObject):
         self.live = []
         self.hwnd = 0
         self.shown = False
+        self.capture_visible = None
         self.rect = None
         self.ticks = 0
         if liquid_snow is None:
@@ -157,6 +160,10 @@ class Snow(QObject):
         if not self.hwnd:
             return
         if want:
+            # Also override the initial affinity set by older bundled liquid_snow binaries.
+            visible = activity.capture_visible()
+            if visible != self.capture_visible and activity.set_capture(self.hwnd):
+                self.capture_visible = visible
             x, y, w, h, k = self.screen_rect()
             if (x, y, w, h) != self.rect:  # сменили разрешение или главный монитор
                 self.rect = (x, y, w, h)

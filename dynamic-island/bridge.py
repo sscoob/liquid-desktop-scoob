@@ -10,12 +10,10 @@ import json
 import os
 import time
 
-from PySide6.QtNetwork import QLocalSocket
-
 from lang import find_widgets_dir
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-SERVER = "DesktopWidgets-Liquid"  # окно-сервер виджетов (main.py виджетов)
+SERVER = "LiquidDesktopScoob-Widgets"  # окно-сервер виджетов (main.py виджетов)
 
 
 
@@ -56,7 +54,7 @@ class Settings:
     def set(self, key, value):
         self.reload_if_changed()  # раздел «Остров» в окне виджетов мог только что поменять файл — не затереть
         self.data[key] = value
-        tmp = self.path + ".tmp"
+        tmp = self.path + ".island.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(self.data, f, ensure_ascii=False, indent=1)
         replace_retry(tmp, self.path)
@@ -89,7 +87,8 @@ settings = Settings()
 
 class Widgets:
     def __init__(self):
-        self.dir = settings.get("widgets_dir") or find_widgets_dir()
+        folder = settings.get("widgets_dir")
+        self.dir = folder if isinstance(folder, str) and folder else find_widgets_dir()
         self.config_path = os.path.join(self.dir, "config.json")
         self.status_path = os.path.join(self.dir, "claude_status.json")
         self.cfg, self.cfg_mtime = {}, 0
@@ -112,8 +111,10 @@ class Widgets:
         if m != self.cfg_mtime:
             try:
                 with open(self.config_path, encoding="utf-8-sig") as f:
-                    self.cfg = json.load(f)
-                self.cfg_mtime = m
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    self.cfg = {k: v for k, v in data.items() if isinstance(v, dict)}
+                    self.cfg_mtime = m
             except (OSError, ValueError):
                 pass  # виджеты как раз пишут — прочитаем в следующий раз
         return self.cfg.setdefault(name, {})
@@ -146,6 +147,8 @@ class Widgets:
             with open(self.config_path, encoding="utf-8-sig") as f:
                 data = json.load(f)
         except (OSError, ValueError):
+            return
+        if not isinstance(data, dict) or not isinstance(data.get(name, {}), dict):
             return
         part = data.setdefault(name, {})
         for k, v in changes.items():

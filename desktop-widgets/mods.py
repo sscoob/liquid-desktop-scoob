@@ -1,6 +1,6 @@
 """Моды: дополнения от сообщества, которые проверил автор Liquid Desktop.
 
-Откуда: только репозиторий автора (Hirtou/liquid-desktop, папка mods/). Там лежит список mods/index.json —
+Откуда: только репозиторий автора (sscoob/liquid-desktop-scoob, папка mods/). Там лежит список mods/index.json —
 название, автор, версия и у каждого файла мода его sha256. Программа качает файлы оттуда же и сверяет каждый
 с суммой из списка: файл подменили или он побился — мод не ставится. Чужие адреса программа не принимает.
 
@@ -27,10 +27,10 @@ import applog
 from core import ROOT, config
 
 API = 1  # какую версию модов понимает эта программа
-REPO = "https://raw.githubusercontent.com/Hirtou/liquid-desktop/main/mods"
+REPO = "https://raw.githubusercontent.com/sscoob/liquid-desktop-scoob/main/mods"
 # LIQUID_MODS_URL — только для проверки на своём компьютере (локальный сервер), в программе не настраивается
 BASE = (os.environ.get("LIQUID_MODS_URL") or REPO).rstrip("/")
-STORE = os.path.join(os.environ.get("LOCALAPPDATA") or ROOT, "LiquidDesktop", "mods")
+STORE = os.path.join(os.environ.get("LOCALAPPDATA") or ROOT, "LiquidDesktopScoob", "mods")
 # моды, которые идут вместе с программой: при первом запуске ставятся и включаются сами (см. seed_bundled)
 BUNDLED = os.path.join(ROOT, "bundled_mods")
 ID_RE = re.compile(r"^[a-z0-9_]{2,32}$")

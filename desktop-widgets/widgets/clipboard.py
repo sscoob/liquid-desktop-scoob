@@ -19,7 +19,6 @@ class History:
     """Одна история на все копии виджета (превью в каталоге показывает ту же)."""
     items = []     # [(текст, когда)], новые сверху
     started = False
-    listeners = []
 
     @classmethod
     def start(cls):
@@ -38,11 +37,6 @@ class History:
         if not value.strip() or len(value) > 200_000:
             return
         cls.items = [(value, time.time())] + [it for it in cls.items if it[0] != value][:MAX - 1]
-        for fn in list(cls.listeners):
-            try:
-                fn()
-            except RuntimeError:  # копию виджета уже удалили (превью каталога)
-                cls.listeners.remove(fn)
 
 
 def ago(sec):
@@ -65,14 +59,10 @@ class ClipboardWidget(DesktopWidget):
         self.clear_rect = None
         self.copied = 0.0
         History.start()
-        History.listeners.append(self.update)
+        # Qt disconnects this slot even for previews disposed with deleteLater().
+        QApplication.clipboard().dataChanged.connect(self.update)
         self.timer = QTimer(self, interval=30 * 1000, timeout=self.update)  # «2 мин» в подписях
         self.timer.start()
-
-    def closeEvent(self, event):
-        if self.update in History.listeners:
-            History.listeners.remove(self.update)
-        super().closeEvent(event)
 
     def add_actions(self, menu):
         a = menu.addAction(tr("Скрывать текст"), self.toggle_hide)

@@ -285,7 +285,7 @@ class Island(QWidget):
         self.look = {}                        # настройки стекла сейчас (refresh_look)
         self.auto_dark = True                 # авто-тема: тёмная ли по фону под островом
         self.bg_gen = 0                       # номер снимка под островом (для кэша стекла)
-        self.snap_until = 0.0
+        self.snap_timer = QTimer(self, singleShot=True, interval=int(SNAP_SECONDS * 1000), timeout=self.apply_capture)
         self.toast = None                     # короткое сообщение: {"kind", "until", ...}
         self.audio = Audio()
         self.vol = self.audio.read()
@@ -317,7 +317,6 @@ class Island(QWidget):
         self.bg_timer = QTimer(self, interval=700, timeout=self.grab_bg)
         # окна открылись/закрылись под островом — стекло сразу, и ещё раз после анимации окна
         self.bg_again, self.bg_kicked = False, 0.0
-        self.black_grabs = 0  # сколько снимков подряд под островом вышли целиком чёрными (см. on_bg)
         self.bg_follow0 = QTimer(self, singleShot=True, interval=50, timeout=self.grab_bg)  # окно успело нарисоваться
         self.bg_follow1 = QTimer(self, singleShot=True, interval=150, timeout=self.grab_bg)
         self.bg_follow2 = QTimer(self, singleShot=True, interval=420, timeout=self.grab_bg)
@@ -397,8 +396,10 @@ class Island(QWidget):
             self.win_hooks = []
 
     def hideEvent(self, event):
+        super().hideEvent(event)
         self.bg_timer.stop()
         self.bg = None
+        self.bg_gen += 1
         QTimer.singleShot(0, self.update_hooks)
 
     def enabled(self):
@@ -411,10 +412,12 @@ class Island(QWidget):
             src = {k: app.get(k, v) for k, v in LOOK_DEFAULT.items()}
         else:
             own = settings.get("look", {})
+            if not isinstance(own, dict):
+                own = {}
             src = {k: own.get(k, v) for k, v in LOOK_DEFAULT.items()}
         # тема оформления — всегда общая с виджетами (вкладка «Темы» в каталоге)
         skin = widgets.section("app").get("skin", "liquid")
-        src["skin"] = skin if skin in skins.SKINS else "liquid"
+        src["skin"] = skin if isinstance(skin, str) and skin in skins.SKINS else "liquid"
         # своя тема: её цвета тоже в конфиге виджетов — поменяли в редакторе, остров перекрасится
         src["custom"] = skins.custom_spec(widgets.section("app").get("custom_skin"))
         # размер свечения встроенной темы («Неон») — ползунок на вкладке «Темы» в каталоге
@@ -430,14 +433,15 @@ class Island(QWidget):
         # прячется от снимков — Discord и OBS его видят; снимать экран под собой тогда нельзя (снял бы сам себя) —
         # стекло из окна под островом (screen.under_small), размытие, замутнение и заливка работают как обычно
         # «Только пока открыт OBS» (настройка виджетов, общая): без OBS — обычное живое стекло
-        src["shots"] = bool(settings.get("on_streams", False)) and             (not widgets.section("app").get("streams_auto", False) or screen.streaming_app_running())
+        src["shots"] = bool(settings.get("on_streams", True)) and (
+            not widgets.section("app").get("streams_auto", False) or screen.streaming_app_running())
         return src
 
     def apply_capture(self):
         """Прятаться от снимков экрана (живое стекло) или быть видным (Discord, OBS) — по настройке."""
         if not self.isVisible():
             return
-        if self.look.get("shots"):
+        if self.look.get("shots", True) or self.snap_timer.isActive():
             screen.include_in_capture(int(self.winId()))
         else:
             screen.exclude_from_capture(int(self.winId()))
@@ -486,6 +490,7 @@ class Island(QWidget):
             else:  # без акрила экран не снимаем вовсе — дешевле
                 self.bg_timer.stop()
                 self.bg = None
+                self.bg_gen += 1
         elif look["acrylic"] and self.isVisible():
             self.grab_bg()  # новое размытие — сразу
         if look["shots"] != shots_was:
@@ -508,17 +513,10 @@ class Island(QWidget):
     # ---------- стекло и скриншоты ----------
 
     def on_screenshot(self):
-        """PrtSc / Win+Shift+S: на миг показаться снимку (обычно нас в снимках нет — так стекло видит, что под ним)."""
-        self.snap_until = time.monotonic() + SNAP_SECONDS
-        self.shot_key_at = time.monotonic()  # Win+Shift+S: снимок придёт, когда выделят область
-        if self.isVisible():
-            screen.include_in_capture(int(self.winId()))
-        QTimer.singleShot(int(SNAP_SECONDS * 1000), self.after_screenshot)
-
-    def after_screenshot(self):
-        if time.monotonic() < self.snap_until - 0.05:  # нажали ещё раз — ждём дальше
-            return
-        self.apply_capture()  # «видно в стримах» — так и остаёмся видны
+        self.shot_key_at = time.monotonic()
+        if not self.look.get("shots", True):
+            self.snap_timer.start()
+            self.apply_capture()
 
     def grab_bg(self):
         look = self.look
@@ -528,32 +526,22 @@ class Island(QWidget):
         if self.bg_busy:  # прошлый снимок ещё считается — снять сразу после него
             self.bg_again = True
             return
-        if not self.isVisible() or time.monotonic() < self.snap_until or not look.get("acrylic"):
-            return
-        # остров обязан быть невидим своему же снимку: иначе он снимает сам себя и с каждым кадром темнеет
-        # («то прозрачный, то нет»). Не вышло спрятаться — пробуем ещё раз; пока нет — ровная заливка без снимка.
-        # «Видно в стримах» — экран не снимаем вовсе, стекло из обоев (wall)
-        hwnd = int(self.winId())
-        wall = bool(look.get("shots"))
-        if not wall and not screen.excluded(hwnd) and not screen.exclude_from_capture(hwnd):
-            if self.bg is not None:
-                self.bg = None
-                self.bg_gen += 1
-                self.repaint_area()
+        if not self.isVisible() or not look.get("acrylic"):
             return
         self.bg_busy = True
+        generation = self.bg_gen
         k = self.devicePixelRatioF()
         g = self.geometry()
         rect = (round(g.x() * k), round(g.y() * k), round(g.width() * k), round(g.height() * k))
 
         def work():
             try:
-                img = screen.frosted(*rect, radius=radius, haze=haze, theme=theme, prev_dark=prev, wallpaper=wall)
+                img = screen.frosted(*rect, radius=radius, haze=haze, theme=theme, prev_dark=prev)
             except Exception as _err:
                 applog.error("island.grab_bg.work", _err)
                 img = None
             try:
-                self.bg_ready.emit(img)
+                self.bg_ready.emit((generation, look, img))
             except RuntimeError:
                 pass
         POOL.submit(work)
@@ -571,24 +559,23 @@ class Island(QWidget):
                 return  # окно не там, где остров
         self.bg_timer.setInterval(700)
         now = time.monotonic()
-        # окно тащат — не чаще ~25 раз в секунду; в «видно в стримах» снимок окна под островом (PrintWindow)
-        # дороже (~30 мс) — не чаще 5 раз в секунду, иначе перетаскивание окна ело до 70% ядра
-        if now - self.bg_kicked > (0.2 if self.look.get("shots") else 0.04):
+        if now - self.bg_kicked > 0.2:  # PrintWindow is expensive during a drag.
             self.bg_kicked = now
             self.grab_bg()
         self.bg_follow0.start()
         self.bg_follow1.start()  # анимация открытия/сворачивания в Windows ~0.25 с — снять и после неё
         self.bg_follow2.start()
 
-    def on_bg(self, img):
+    def on_bg(self, result):
         self.bg_busy = False
-        img, lum = img if img is not None else (None, 0.5)  # стекло и яркость того, что под островом
+        generation, look, frame = result
         if self.bg_again:  # пока считали, под островом ещё что-то поменялось
             self.bg_again = False
             QTimer.singleShot(0, self.grab_bg)
-        if img is not None and self.isVisible() and self.fix_black_grab(lum):
+        if generation != self.bg_gen or look != self.look or not self.look.get("acrylic"):
             return
-        if img is not None and self.isVisible():
+        if frame is not None and self.isVisible():
+            img, lum = frame
             # под островом то же самое — снимаем всё реже (до раза в 3 с); поменялось — снова часто
             same = self.bg is not None and img == self.bg
             self.bg_timer.setInterval(min(3000, self.bg_timer.interval() + 500) if same else 700)
@@ -596,44 +583,12 @@ class Island(QWidget):
                 return
             self.bg = img
             # авто-тема: по яркости того, что под островом (между порогами — как была)
+            self.bg_gen += 1
             self.bg_lum = lum
             self.auto_dark = lum < (TO_LIGHT if self.auto_dark else TO_DARK)
             if self.look.get("theme") == "auto" and self.auto_dark != DARK:
                 self.refresh_look(force=True)
-            self.bg_gen += 1
             self.repaint_area()
-
-    def fix_black_grab(self, lum):
-        """Windows иногда ломает окну «не попадать в снимки» (23.11.2026, сборка 26300): флаг стоит, а в снимке
-        на месте острова — чёрный прямоугольник. Стекло тогда снимает этот чёрный и больше не меняется. Настоящий
-        экран целиком чёрным (до нуля) под островом почти не бывает: 2 таких снимка подряд — заново включить
-        невидимость, не помогло (5 подряд) — пересоздать окно спрятав и показав его. -> True, если снимок плохой."""
-        if lum > 0.0 or self.look.get("shots"):
-            # «видно в стримах»: экран не снимаем, прятаться не от чего — чёрное под островом это просто чёрное
-            # окно (видео, терминал); иначе остров дёргал невидимость и пересоздавал окно каждые пару секунд
-            self.black_grabs = 0
-            return False
-        if screen.fullscreen_monitor() is not None:
-            # впереди игра на весь экран: она в снимки не попадает, чёрное — это нормально. Окно не трогаем:
-            # пересоздание острова отбирало фокус, и игра сворачивалась (11.12.2026, War Thunder, громкость)
-            self.black_grabs = 0
-            return True
-        self.black_grabs += 1
-        self.bg_timer.setInterval(700)
-        hwnd = int(self.winId())
-        if self.black_grabs == 2:
-            applog.line("остров: снимок под островом чёрный — заново прячусь от снимков")
-            screen.include_in_capture(hwnd)
-            QTimer.singleShot(60, lambda: (screen.exclude_from_capture(int(self.winId())), self.grab_bg()))
-        elif self.black_grabs == 5:
-            applog.line("остров: снимок всё ещё чёрный — пересоздаю окно")
-            self.hide()
-            # retarget сам покажет остров, если ему есть что показывать (не во время игры и т.п.);
-            # showEvent заново прячет окно от снимков и запускает стекло
-            QTimer.singleShot(120, self.retarget)
-        elif self.black_grabs > 5 and self.black_grabs % 40 == 0:
-            applog.line("остров: снимок под островом остаётся чёрным")
-        return True
 
     # ---------- музыка ----------
 
@@ -884,7 +839,7 @@ class Island(QWidget):
 
     def wanted_lang(self):
         """Язык острова: свой (настройки острова) или как у виджетов."""
-        return settings.get("lang") or widgets.section("app").get("lang") or lang.system_lang()
+        return lang.choose_language(settings.get("lang"), widgets.section("app").get("lang"))
 
     def restart(self):
         """Язык читается при запуске (подписи меню собираются тогда же) — сменили язык: перезапуск."""

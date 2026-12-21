@@ -35,7 +35,7 @@ GLASS_HZ = 30
 def stream_mode():
     """«Видно в стримах» сейчас в силе? Включено, и (если «Только пока открыт OBS») OBS запущен."""
     app = config.section("app")
-    return bool(app.get("on_screenshots")) and (not app.get("streams_auto", False) or glass.streaming_app_running())
+    return bool(app.get("on_screenshots", True)) and (not app.get("streams_auto", False) or glass.streaming_app_running())
 
 
 def glass_ms():
@@ -141,7 +141,9 @@ class Config:
                 pass
 
     def section(self, name):
-        return self.data.setdefault(name, {})
+        if not isinstance(self.data.get(name), dict):
+            self.data[name] = {}
+        return self.data[name]
 
     def save(self):
         # сначала во временный файл, потом подмена целиком: выключат свет посреди записи — старый файл цел
@@ -215,7 +217,7 @@ class Activity:
         self.ticks = 0
         self.cursor = None
         self.moved = 0.0  # когда последний раз двигалась мышь
-        self.snap_until = 0.0  # до этого момента идёт скриншот: виджеты видны, стекло замерло
+        self.snap_timer = None
         self.editing = False   # «Двигать виджеты»: виджеты подняты наверх, иначе вшиты под ярлыки
         self.wpe = None        # идут живые обои (Wallpaper Engine) — под ярлыками ничего не видно
         self.under_icons = False  # режим: вшиты под ярлыки или обычные окна на рабочем столе (под всеми окнами)
@@ -223,7 +225,7 @@ class Activity:
         self.checks = 0
         self.last_check = 0.0
         # сколько кадров в работе на каждом мониторе: новый не снимаем, пока старый не готов
-        self.inflight = {}
+        self.inflight = {}  # monitor -> worker futures, owned by the GUI thread
         self.cover = None  # окно впереди (физ. пиксели), если пользователь в окне
         self.desk_front = False  # впереди сам рабочий стол (Win+D) — виджеты временно «поверх всех»
         self.fs_monitor = None  # монитор игры на весь экран
@@ -235,6 +237,8 @@ class Activity:
             # «Под ярлыками» и «В рабочем столе» убраны (20.11.2026): виджеты — всегда обычные окна на рабочем столе,
             # даже если в старых настройках режим был включён
             self.under_icons = False
+            self.stream_on = stream_mode()
+            self.snap_timer = QTimer(singleShot=True, interval=int(SNAP_SECONDS * 1000), timeout=self.update_capture_visibility)
             self.hook = glass.watch_screenshot_keys(self.on_screenshot)
             if PROFILE is not None:
                 self.prof_timer = QTimer(interval=20000, timeout=profile_report)
@@ -289,20 +293,24 @@ class Activity:
         activity._widgets = None
 
     def on_screenshot(self):
-        """Нажали клавишу скриншота: показать виджеты снимку (стекло замрёт, иначе оно снимет само себя)."""
-        self.snap_until = time.monotonic() + SNAP_SECONDS
-        for w in self.widgets():
-            if w.isVisible() and w.live and not getattr(w, "src_wpe", False):
-                glass.include_in_capture(int(w.winId()))
-        QTimer.singleShot(int(SNAP_SECONDS * 1000), self.after_screenshot)
+        if not stream_mode():
+            self.snap_timer.start()
+            self.update_capture_visibility()
 
-    def after_screenshot(self):
-        if time.monotonic() < self.snap_until - 0.05:  # нажали ещё раз — ждём дальше
-            return
+    def capture_visible(self):
+        return stream_mode() or bool(self.snap_timer and self.snap_timer.isActive())
+
+    def set_capture(self, hwnd):
+        setter = glass.include_in_capture if self.capture_visible() else glass.exclude_from_capture
+        return setter(hwnd)
+
+    def update_capture_visibility(self):
         for w in self.widgets():
-            if w.isVisible() and w.live and not getattr(w, "src_wpe", False):  # «видно в стримах» — не прятать
-                glass.exclude_from_capture(int(w.winId()))
-                w.due = 0.0
+            if w.keep_bottom and w.isVisible():
+                w.apply_capture_visibility()
+        for window in QApplication.topLevelWidgets():
+            if getattr(window, "widget_overlay", False) and window.isVisible():
+                self.set_capture(int(window.winId()))
 
     def tick(self):
         self.ticks += 1
@@ -317,8 +325,6 @@ class Activity:
                 for w in self.widgets():
                     if w.isVisible() and not self.covered(w):
                         w.update()
-        if now < self.snap_until:
-            return
         # рабочий стол сам по себе не меняется — только когда двигаешь мышь;
         # мышь замерла на 1 с — виджеты на столе смотрят под себя 2 раза в секунду (и реже, если ничего не меняется)
         pos = QCursor.pos()
@@ -345,6 +351,10 @@ class Activity:
         if self.timer.interval() != rate:
             self.timer.setInterval(rate)
         groups = {}
+        for monitor, jobs in list(self.inflight.items()):
+            self.inflight[monitor] = [job for job in jobs if not job.done()]
+            if not self.inflight[monitor]:
+                del self.inflight[monitor]
         # срок следующего снимка (w.due) — по точным часам: time.monotonic в Windows шагает по 15.6 мс, и стекло
         # не обновлялось чаще 64 раз в секунду при любой «Частоте акрила» (замер 26.11.2026)
         pnow = time.perf_counter()
@@ -360,13 +370,13 @@ class Activity:
                 break
             # кому пора — и заодно тем, кому скоро (до 40% интервала, не больше 0.2 с): один снимок монитора
             # на всех, а не по одному
-            if w.interval is None or not w.isVisible() or w.isMinimized() \
+            if w.busy or w.interval is None or not w.isVisible() or w.isMinimized() \
                     or pnow < w.due - min(0.2, w.interval * 0.0004):
                 continue
             win, monitor = self.win_rect(w, True)
             # снимков одного монитора в работе одновременно: при высокой «Частоте акрила» — два (пока один
             # считает стекло, второй уже снимает экран), иначе один
-            if self.inflight.get(monitor, 0) >= (2 if GLASS_HZ >= 60 else 1):
+            if len(self.inflight.get(monitor, ())) >= (2 if GLASS_HZ >= 60 else 1):
                 continue
             # закрыт окном целиком — не видно, снимать незачем. Закрыт частью — снимаем: видимый край
             # иначе так и показывал бы то, что было под ним раньше (чёрное окно, которое уже свернули)
@@ -404,109 +414,42 @@ class Activity:
                     interval = max(interval, 900 / fps)
                 # 05.12.2026 пробовали «вдали от мыши — 15 раз в секунду»: нагрузка не изменилась (160% ядра и так,
                 # и так) — с 16 виджетами пул и без того работает на пределе: дальние получают ~9 кадров, ближние ~21
-            if getattr(w, "src_wpe", False) and time.monotonic() - glass.WPE_DARK["seen"] < 5:
+            if time.monotonic() - glass.WPE_DARK["seen"] < 5:
                 # «видно в стримах» над обоями-сценой: кадр — снимок всего рабочего стола (~27 мс, грузит и DWM),
                 # поэтому не чаще 10 раз в секунду, с «Повышенным обновлением» — 30
                 interval = max(interval, 33 if boost else 100)
             w.due = pnow + interval / 1000
             w.cap_at = pnow
-            args, (win, monitor, inset, cw, ch, dpr, wpe) = w._job()
-            # wpe — «видно в стримах» при живых обоях: кадр из окна Wallpaper Engine, а не с экрана
-            # из окна живых обоев кадра может не быть (Wallpaper Engine запущен, но обои на этом мониторе — обычные,
-            # или он на паузе) — тогда стекло из картинки обоев Windows; где она на экране — узнаём здесь, в главном потоке
-            fb = w.wallpaper_src() if wpe else None
-            groups.setdefault((monitor, wpe), []).append((w, args, glass.capture_rect(win, inset, cw, ch, dpr), fb))
-        for (monitor, wpe), items in groups.items():
-            self.inflight[monitor] = self.inflight.get(monitor, 0) + 1
-            POOL.submit(self.capture_group, monitor, items, wpe)
+            args, (win, monitor, inset, cw, ch, dpr) = w._job()
+            rect = glass.capture_rect(win, inset, cw, ch, dpr)
+            groups.setdefault(monitor, []).append((w, args, rect, w.wallpaper_src()))
+        for monitor, items in groups.items():
+            job = POOL.submit(self.capture_group, monitor, items)
+            self.inflight.setdefault(monitor, []).append(job)
 
     @staticmethod
-    def capture_group(monitor, items, wpe=False):
+    def capture_group(monitor, items):
         """Фоновый поток: один снимок на монитор, дальше каждый виджет — своё стекло."""
         try:
-            shots = (glass.capture_many_wpe if wpe else glass.capture_many)(monitor, [it[2] for it in items])
+            shots = glass.capture_many_wpe(monitor, [it[2] for it in items])
         except Exception as _err:
             applog.error("core.Activity.capture_group", _err)
             shots = [None] * len(items)
-        try:
-            for (w, args, _, fb), src in zip(items, shots):
-                if src is None and fb is not None:  # 01.12.2026: без этого стекло пропадало совсем
-                    try:
-                        src = glass.from_wallpaper(*fb)
-                    except Exception as _err:
-                        applog.error("core.Activity.capture_group.wallpaper", _err)
-                w._deliver(DesktopWidget._render(args, src))
-        finally:
-            activity.inflight[monitor] -= 1
-
-    CLEAN_EVERY = 600  # с: чистый кадр стола под живыми обоями-сценой — раз в 10 минут (и при смене обоев)
-
-    def clean_frame(self):
-        """«Видно в стримах» + живые обои-сцена (их окно снимается только чёрным): виджеты на миг прячутся от
-        снимков, и кадр стола снимается целиком — стекло из него, в настоящих цветах и на своих местах. В стриме
-        виджеты на этот миг (~0.1 с) пропадают — поэтому редко."""
-        if self.editing or getattr(self, "_clean_busy", False) or time.monotonic() - glass.DESK_FAIL["seen"] > 5:
-            return
-        ws = [w for w in self.widgets() if w.isVisible() and getattr(w, "src_wpe", False)]
-        if not ws:
-            return
-        screens = QGuiApplication.screens()
-        now = time.monotonic()
-        need = []
-        for i, sc in enumerate(screens):
-            if not any(w.screen() is sc for w in ws):
-                continue
-            c = glass.CLEAN.get(i)
-            if c is None or now - c[1] > self.CLEAN_EVERY or c[2] != glass.wpe_preview(i):
-                need.append(i)
-        if not need or now - getattr(self, "_clean_try", 0.0) < 2.0:
-            return
-        self._clean_try = now
-        # только когда на мониторе один стол: иначе в кадр попала бы игра или браузер (проверено 01.12.2026)
-        def phys(sc):
-            g, k = sc.geometry(), sc.devicePixelRatio()
-            return (round(g.x() * k), round(g.y() * k), round((g.x() + g.width()) * k), round((g.y() + g.height()) * k))
-        need = [i for i in need if glass.desktop_clear(phys(screens[i]))]
-        if not need:
-            return
-        self._clean_busy = True
-        for w in ws:
-            glass.exclude_from_capture(int(w.winId()))
-        QTimer.singleShot(90, lambda: self._clean_grab(ws, need))  # пусть Windows перерисует экран без них
-
-    def _clean_grab(self, ws, need):
-        try:
-            screens = QGuiApplication.screens()
-            for i in need:
-                if i < len(screens):
-                    g = screens[i].geometry()
-                    img = screens[i].grabWindow(0).toImage().scaled(g.width(), g.height(), Qt.IgnoreAspectRatio,
-                                                                    Qt.SmoothTransformation)
-                    glass.CLEAN[i] = (glass.to_array(img), time.monotonic(), glass.wpe_preview(i))
-        except Exception as _err:
-            applog.error("core.Activity.clean_frame", _err)
-        finally:
-            for w in ws:
+        for (w, args, _, fb), src in zip(items, shots):
+            if src is None and fb is not None:
                 try:
-                    if getattr(w, "src_wpe", False):
-                        glass.include_in_capture(int(w.winId()))
-                except RuntimeError:  # виджет закрыли
-                    pass
-            self._clean_busy = False
-            self.refresh_glass()
+                    src = glass.from_wallpaper(*fb)
+                except Exception as err:
+                    applog.error("core.Activity.capture_group.wallpaper", err)
+            w._deliver(DesktopWidget._render(args, src))
 
     def check(self):
         self.checks += 1
-        self.clean_frame()
-        if self.checks % 8 == 0 and config.section("app").get("streams_auto", False):
-            # «Только пока открыт OBS»: запустили / закрыли OBS — виджеты сами становятся видны в стриме или
-            # возвращаются к живому акрилу (быстрее и легче для процессора)
+        if self.checks % 8 == 0:
             on = stream_mode()
-            if on != getattr(self, "stream_on", on):
-                for w in self.widgets():
-                    if w.isVisible():
-                        w.setup_capture()
-            self.stream_on = on
+            if on != self.stream_on:
+                self.stream_on = on
+                self.update_capture_visibility()
         if self.checks % 20 == 0:  # раз в ~5 с: пояс системы могли сменить; не запустили/закрыли живые обои?
             glass.refresh_timezone()
             if not self.editing and config.section("app").get("desktop_child", False):
@@ -530,8 +473,8 @@ class Activity:
                 for w in self.widgets():
                     if w.placed:
                         w.place()
-                    if stream_mode() and w.isVisible():
-                        w.setup_capture()  # живые обои включили/выключили — стекло из их окна или из обоев
+                    if w.isVisible():
+                        w.setup_capture()
         mode = glass.foreground()
         refresh = False
         # Впереди сам рабочий стол (Win+D, «Свернуть все», клик по пустому столу). На «Показать рабочий стол»
@@ -542,7 +485,9 @@ class Activity:
         # а стол действительно встал НАД виджетами. Поднялись — держим, пока впереди стол
         # (поднятые, они уже выше стола, и проверка сама по себе сразу отпустила бы их обратно).
         desk = glass.foreground_class() in glass.DESKTOP_CLASSES
-        if not desk and self.desk_front and not glass.foreground_shown():
+        if self.desk_front and glass.user32.GetForegroundWindow() in self.own_hwnds():
+            front = True  # Focus on a text field must not drop the widgets behind Explorer.
+        elif not desk and self.desk_front and not glass.foreground_shown():
             # После Win+D Windows через секунду-две отдаёт фокус свёрнутому окну (браузеру), хотя его не видно:
             # раньше виджеты в этот момент опускались — и рабочий стол снова их закрывал. Пока окно впереди
             # свёрнуто или спрятано, считаем, что впереди всё ещё стол.
@@ -588,7 +533,7 @@ class Activity:
             to_desk = self.mode == "desktop"
             for w in self.widgets():  # открылись — сразу свежий кадр и стекло, а не то, что было до окна
                 if w.isVisible():
-                    saved = getattr(w, "desk_glass", None) if to_desk and not w.on_top() else None
+                    saved = getattr(w, "desk_glass", None) if to_desk and w.live and not w.on_top() else None
                     if saved is not None and saved[1].size() == w.card().size():
                         w.gen += 1  # снимки, заказанные раньше (с окном в кадре), отбросятся
                         w.apply((w.gen, saved))
@@ -603,9 +548,8 @@ class Activity:
         if self.mode != "desktop" or self.editing:
             return
         for w in self.widgets():
-            if w.placed and w.keep_bottom and not w.pinned:
-                if not w.isVisible():
-                    w.show()
+            if (w.placed and w.keep_bottom and not w.pinned and w.isVisible()
+                    and not w.desktop_attached() and glass.desktop_over(int(w.winId()))):
                 w.sync_topmost()
 
     def refresh_glass(self):
@@ -825,7 +769,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         self.theme_mem = {}    # яркость фона (шагами по 0.05) -> какая тема была над таким фоном
         self.glass_img = None
         self.shadow_img = None
-        self.live = False      # видно ли живой экран под стеклом
+        self.live = False      # Wallpaper Engine can supply live frames
         self.last_src = None
         self.busy = False      # стекло считается в фоне
         self.pending = False   # пока считалось, просили ещё раз
@@ -839,12 +783,16 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         self.setContentsMargins(SHADOW, SHADOW, SHADOW, SHADOW)
         self.apply_flags()
         self.set_dark(False)
-        if "x" not in self.cfg:
-            # первый раз — по центру главного экрана, где его сразу видно (окончательный размер виджет узнает
-            # позже — тогда и доцентрируется, см. center_new); каждый следующий новый — чуть ниже и правее,
-            # чтобы два только что включённых не легли ровно друг на друга
+        try:
+            x, y = int(self.cfg["x"]), int(self.cfg["y"])
+            if not (-2**31 <= x < 2**31 and -2**31 <= y < 2**31):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, OverflowError):
+            self.cfg.pop("x", None)
+            self.cfg.pop("y", None)
             self.new_spot = True
-        self.move(self.cfg.get("x", 0), self.cfg.get("y", 0))
+            x = y = 0
+        self.move(x, y)
 
         # свет под курсором
         # 60 кадров в секунду (было 33 мс — на деле ~23 к/с, свет заметно отставал от мыши); точный таймер:
@@ -934,6 +882,9 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         иначе — под ярлыки, как обои. С живыми обоями (Wallpaper Engine) под ярлыками ничего не видно
         (их видео закрывает) — тогда тоже обычное окно, чтобы виджеты не пропадали."""
         self.placed = True
+        # Resolve the final position before the first native frame is shown.
+        self.center_new()
+        self.keep_on_screen()
         if activity.editing:
             if self.desktop_host:
                 self.desktop_host.detach()
@@ -944,75 +895,49 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             self.unpin()
         else:
             self.pin()
-        QTimer.singleShot(0, self.center_new)  # под ярлыками окно скрыто — showEvent не придёт
-        QTimer.singleShot(0, self.keep_on_screen)
 
     def nativeEvent(self, event_type, message):
         if self.desktop_attached():  # внутри рабочего стола: свой фокус для полей ввода, порядком окон не командуем
             self.desktop_host.native_focus(wt.MSG.from_address(int(message)).message)
             return super().nativeEvent(event_type, message)
-        if wt.MSG.from_address(int(message)).message == 0x001E:  # WM_TIMECHANGE: перевели часы или сменили пояс
+        msg = wt.MSG.from_address(int(message))
+        if msg.message == 0x001E:  # WM_TIMECHANGE: перевели часы или сменили пояс
             glass.refresh_timezone()
             self.update()
-        # не поверх окон: что бы ни делали (клик, перетаскивание), окно остаётся в самом низу
-        if self.keep_bottom and not activity.editing and not self.pinned and activity.desk_front:
-            # Впереди сам рабочий стол (Win+D) — встаём «поверх всех». Сами, и сообщение Qt не отдаём:
-            # у окна «всегда снизу» Qt тут же меняет «поверх всех» обратно на «в самый низ», и виджет
-            # оставался под рабочим столом.
-            msg = wt.MSG.from_address(int(message))
-            if msg.message == 0x0046:  # WM_WINDOWPOSCHANGING
+        if self.keep_bottom and msg.message == 0x0046:  # WM_WINDOWPOSCHANGING
+            # Let only explicit placement change the stack. Preserve move/resize flags.
+            if not getattr(self, "_placing", False) and not activity.editing:
                 pos = glass.WINDOWPOS.from_address(msg.lParam)
-                pos.hwndInsertAfter = -1  # HWND_TOPMOST
-                pos.flags &= ~0x0004      # без SWP_NOZORDER
-                return True, 0
-        if getattr(self, "_dropping", False):  # первый шаг «снять поверх всех» — пропускаем как есть, мимо Qt
-            msg = wt.MSG.from_address(int(message))
-            if msg.message == 0x0046:
-                return True, 0
-        if self.keep_bottom and not activity.editing and not self.pinned and not activity.desk_front:
-            msg = wt.MSG.from_address(int(message))
-            if msg.message == 0x0046:  # WM_WINDOWPOSCHANGING
-                pos = glass.WINDOWPOS.from_address(msg.lParam)
-                # прямо над рабочим столом (окно с ярлыками), а не «в самый низ»: в некоторых сборках Windows 11
-                # рабочий стол не самый нижний, и HWND_BOTTOM прятал виджет под ним — видно было только
-                # при «Двигать виджеты»
-                above = glass.above_desktop(int(msg.hWnd or 0))  # не winId(): окно может ещё создаваться
-                if above == -1:  # уже прямо над рабочим столом — порядок не трогаем
-                    pos.flags |= 0x0004  # SWP_NOZORDER
-                else:
-                    pos.hwndInsertAfter = above
-                    pos.flags &= ~0x0004  # без SWP_NOZORDER
-            elif msg.message == 0x0047:  # WM_WINDOWPOSCHANGED: ушли в самый низ — подложку снова под себя
-                self.follow_backdrop()
+                pos.flags |= 0x0004  # SWP_NOZORDER
+        elif self.keep_bottom and msg.message == 0x0047:
+            self.follow_backdrop()
         return super().nativeEvent(event_type, message)
 
     def apply_flags(self):
+        # Changing Qt flags hides the HWND. Keep it stable across edit mode.
         flags = Qt.FramelessWindowHint | Qt.Tool
-        flags |= Qt.WindowStaysOnTopHint if self.on_top() else Qt.WindowStaysOnBottomHint
-        visible = self.isVisible()
+        if not getattr(self, "keyboard_input", False) and type(self).keyPressEvent == QWidget.keyPressEvent:
+            flags |= Qt.WindowDoesNotAcceptFocus
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setWindowFlags(flags)
-        if visible:
-            self.show()
-        self.sync_topmost()
 
     def sync_topmost(self):
-        """Поверх всех окон — сами: Qt при смене флага у окна-инструмента «поверх» в Windows не ставит
-        (флаг Qt есть, WS_EX_TOPMOST нет — «Двигать виджеты» не поднимал их над окнами)."""
-        if not self.isVisible() or self.pinned or self.desktop_attached():
+        if not self.keep_bottom or not self.isVisible() or self.pinned or self.desktop_attached():
             return
-        # -1 — поверх всех, -2 — снять «поверх всех»; дальше nativeEvent сам опустит виджет к рабочему столу
-        top = self.on_top() or (self.keep_bottom and activity.desk_front)
         hwnd = int(self.winId())
-        was_top = bool(glass.user32.GetWindowLongW(hwnd, -20) & 0x8)  # WS_EX_TOPMOST
-        self._dropping = was_top and not top
-        glass.user32.SetWindowPos(hwnd, wt.HWND(-1 if top else -2), 0, 0, 0, 0,
-                                  0x0001 | 0x0002 | 0x0010)  # без сдвига, размера и активации
-        if self._dropping:
-            # Сняли «поверх всех» — Windows кладёт окно на верх обычных окон, то есть над открытым окном
-            # (виджет висел поверх браузера после Win+D). Вторым шагом опускаем к рабочему столу.
-            self._dropping = False
-            if self.keep_bottom and not self.on_top():
-                glass.user32.SetWindowPos(hwnd, wt.HWND(1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+        top = self.on_top() or activity.desk_front
+        was_top = bool(glass.user32.GetWindowLongW(hwnd, -20) & 0x8)
+        flags = 0x0001 | 0x0002 | 0x0010  # no resize, move or activation
+        self._placing = True
+        try:
+            if top != was_top:
+                glass.user32.SetWindowPos(hwnd, wt.HWND(-1 if top else -2), 0, 0, 0, 0, flags)
+            if not top:
+                above = glass.above_desktop(hwnd)
+                if above != -1:
+                    glass.user32.SetWindowPos(hwnd, above, 0, 0, 0, 0, flags)
+        finally:
+            self._placing = False
 
     # ---------- под ярлыками ----------
 
@@ -1032,10 +957,11 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         if self.pinned:
             self.pinned.destroy()
             self.pinned = None
-        self.glass_img = None
-        self.flat_key = None  # стекло посчитать заново (живое или изморозь — по режиму)
-        self.apply_flags()
-        self.show()
+        if self.isVisible():
+            self.sync_topmost()
+            self.rebuild()
+        else:
+            self.show()
 
     def push_interval(self):
         """Как часто обновлять картинку под ярлыками (метеочасы — чаще, ради секундной стрелки)."""
@@ -1080,7 +1006,8 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
     def scale(self):
         if getattr(self, "preview", False) or not self.resizable():
             return 1.0
-        return float(self.cfg.get("scale", 1.0))
+        value = self.cfg.get("scale", 1.0)
+        return float(value) if type(value) in (int, float) and self.SIZES[0] <= value <= self.SIZES[-1] else 1.0
 
     def setFixedSize(self, w, h=None):
         if h is None:
@@ -1123,6 +1050,15 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             QWidget.setFixedSize(self, w, h)
 
     def event(self, e):
+        # Reject Alt+F4 before subclass close handlers tear down audio, clipboard or editors.
+        if (e.type() == QEvent.Close and e.spontaneous() and self.keep_bottom
+                and not QApplication.closingDown() and not getattr(self, "preview", False)):
+            e.ignore()
+            return True
+        if e.type() == QEvent.Hide and getattr(self, "_drag", None) is not None:
+            self._drag = self._swipe = None
+            self._decide = False
+            self.jelly_release()
         # «Желе»: пока карточка пружинит, кадр — картинка виджета с искажением (jelly.py)
         if e.type() == QEvent.Paint and self._jelly_xf is not None:
             t0 = time.perf_counter()
@@ -1198,7 +1134,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
 
     def center_new(self):
         """Новый виджет — в центр главного экрана (уже зная свой размер), и запомнить место."""
-        if not getattr(self, "new_spot", False) or getattr(self, "preview", False):
+        if not getattr(self, "placed", False) or not getattr(self, "new_spot", False) or getattr(self, "preview", False):
             return
         self.new_spot = False
         g = QGuiApplication.primaryScreen().availableGeometry()
@@ -1215,16 +1151,20 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         activity._widgets = None  # список виджетов — собрать заново
-        QTimer.singleShot(0, self.center_new)
         QTimer.singleShot(0, self.keep_on_screen)
         self.setup_capture()
         self.sync_topmost()
         # разворачивают из свёрнутого (значок на панели задач, Alt+Tab) — показ от самой Windows (spontaneous),
         # со своей анимацией: наше плавное появление поверх неё гасило уже показанное окно до нуля —
         # «открылось, пропало, снова открылось»
-        if getattr(self, "_skip_fade", False) or self.desktop_attached() or event.spontaneous():
-            self._skip_fade = False
-            if event.spontaneous() and self.windowOpacity() < 1:
+        if self.keep_bottom:
+            return  # Never fade an interactive desktop window back to zero.
+        if hasattr(self, "fade"):
+            self.fade.stop()
+            self.fade.deleteLater()
+            del self.fade
+        if event.spontaneous():
+            if self.windowOpacity() < 1:
                 self.setWindowOpacity(1.0)
             return
         self.setWindowOpacity(0)
@@ -1281,15 +1221,15 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         if self.live:
             # масштаб виджета — как лишний «dpr»: снимаем увеличенный кусок экрана, ужимаем до обычного размера
             win, monitor = glass.window_rect(int(self.winId()))
-            # кадр из живых обоев может не прийти — запасной: картинка обоев Windows (см. _compute)
-            self._fb = self.wallpaper_src() if getattr(self, "src_wpe", False) else None
-            return args, (win, monitor, SHADOW, card.width(), card.height(), self.devicePixelRatioF() * self.scale(),
-                          getattr(self, "src_wpe", False))
-        return args, glass.from_wallpaper(self.screen().geometry(), self.card_on_screen())
+            return args, (win, monitor, SHADOW, card.width(), card.height(), self.devicePixelRatioF() * self.scale())
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        return args, glass.from_wallpaper(screen.geometry(), self.card_on_screen()) if screen else None
 
     def wallpaper_src(self):
         """Откуда брать обои, если кадр живых обоев не снялся: экран, карточка на нём и номер монитора."""
-        screen = self.screen()
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        if not screen:
+            return None
         screens = QGuiApplication.screens()
         return screen.geometry(), self.card_on_screen(), screens.index(screen) if screen in screens else None
 
@@ -1333,7 +1273,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         """Заказать новое стекло в фоне. Пока прошлое считается — запомнить и заказать потом (склейка)."""
         if PROFILE is not None:
             PROFILE.setdefault("стекло " + self.key, [0, 0.0])[0] += 1
-        if not self.isVisible() or self.snapping():
+        if not self.isVisible():
             return
         if self.flat_mode():
             self.update_flat()
@@ -1341,33 +1281,24 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         if self.busy:
             self.pending = True
             return
+        job = self._job()
         self.busy = True
-        POOL.submit(self._work, *self._job())
+        POOL.submit(self._work, *job, self.wallpaper_src() if self.live else None)
+
+    def apply_capture_visibility(self):
+        if self.desktop_attached():
+            return
+        if self.keep_bottom:
+            activity.set_capture(int(self.winId()))
 
     def setup_capture(self):
-        """Живое стекло (окно скрыто от снимков экрана, видно, что под ним) или
-        «видно на скриншотах всегда» (стекло из обоев). Окно пересоздаётся при смене флагов —
-        поэтому зовём при каждом показе."""
-        hwnd = int(self.winId())
-        app = config.section("app")
-        if self.desktop_attached():  # ребёнок рабочего стола не прячется от снимков — стекло из обоев
-            self.live = False
-            self.set_rate()
-            self.last_src = None
-            self.rebuild()
-            return
-        # «Видно на скриншотах и в стримах»: окно не прячется от снимков (Discord, OBS, «Ножницы» его видят),
-        # поэтому снимать экран под собой нельзя (снимет само себя) — стекло из обоев, и с акрилом тоже
-        self.src_wpe = False
-        streams = stream_mode()
-        if self.flat_mode() or streams:
-            glass.include_in_capture(hwnd)
-            # живые обои: кадр — прямо из окна Wallpaper Engine (наших окон в нём нет), обновляется как живое
-            # стекло; без них — картинка обоев Windows
-            self.src_wpe = streams and bool(activity.wpe) and not self.flat_mode()
-            self.live = self.src_wpe
-        else:  # акрил — живой: снимаем то, что под окном (для PrtSc окно на миг показывается само)
-            self.live = glass.exclude_from_capture(hwnd)
+        # Background sources never include the composited desktop, even during a mode switch.
+        self.apply_capture_visibility()
+        self.gen += 1
+        self.shown_gen = self.gen
+        self.desk_glass = None
+        self.apply_backdrop()
+        self.live = bool(activity.wpe) and not self.flat_mode() and not self.desktop_attached()
         self.set_rate()
         self.last_src = None
         self.rebuild()
@@ -1408,7 +1339,8 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
     def follow_backdrop(self):
         """Подложка — точно под карточкой и сразу под окном виджета (после любого сдвига и смены места в стопке)."""
         bd = getattr(self, "_bd", None)
-        if not bd or not bd.hwnd or not self.isVisible():
+        if (not bd or not bd.hwnd or not self.isVisible() or self.isMinimized()
+                or not self.flat_mode() or self.pinned):
             return
         hwnd = int(self.winId())
         r = wt.RECT()
@@ -1443,21 +1375,17 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             self.update()
         self.apply_backdrop(dark)
 
-    def snapping(self):
-        """Идёт скриншот — живое стекло не снимаем (иначе снимет само себя)."""
-        return self.live and not getattr(self, "src_wpe", False) and time.monotonic() < activity.snap_until
-
     def rebuild_now(self):
         """Посчитать сразу — при перетаскивании, чтобы стекло не отставало от окна."""
-        if self.isVisible() and not self.snapping():
+        if self.isVisible():
             if self.flat_mode():  # сплошное стекло (окно настроек, изморозь) от места не зависит
                 self.update_flat()
                 return
             job = self._job()
-            self.apply(self._compute(*job, getattr(self, "_fb", None)))
+            self.apply(self._compute(*job, self.wallpaper_src() if self.live else None))
 
-    def _work(self, args, how):
-        self._deliver(self._compute(args, how, getattr(self, "_fb", None)))
+    def _work(self, args, how, fb):
+        self._deliver(self._compute(args, how, fb))
 
     def _deliver(self, result):
         """Из фонового потока — в окно (сигнал сам перейдёт в главный поток)."""
@@ -1551,6 +1479,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
     def moveEvent(self, event):
         # было два moveEvent — второй перекрывал первый, и подложка Windows не ехала за виджетом
         super().moveEvent(event)
+        self.desk_glass = None
         self._rect_cache = None  # covered() — снова спросить Windows, где окно
         self.jelly_moved(QPoint(self.x(), self.y()))
         if getattr(self, "_drag", None) is not None:  # тащат — с виджета сыплется снег (наведение и клик не трогают)
@@ -1569,6 +1498,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         self.rebuild()
 
     def resizeEvent(self, event):
+        self._rect_cache = self.desk_glass = None
         self.rebuild()
 
     def paintEvent(self, event):
@@ -1859,8 +1789,12 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
     def changeEvent(self, event):
         # виджет — часть рабочего стола: «свернуть все» (Win+D и т.п.) не должно его сворачивать
         if event.type() == QEvent.WindowStateChange and self.keep_bottom and self.isMinimized():
-            QTimer.singleShot(0, self.showNormal)
+            QTimer.singleShot(0, self.restore_minimized)
         super().changeEvent(event)
+
+    def restore_minimized(self):
+        if self.placed and not self.pinned and self.isMinimized() and not self.isHidden():
+            self.showNormal()
 
     def hover_tick(self):
         """Свет за курсором: перерисовать, только если курсор сдвинулся (раньше — 30 раз в секунду весь
@@ -1919,6 +1853,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
                 return
             self._drag = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             self._press = (event.globalPosition().toPoint(), event.position() / self.scale())
+            self._moved = False
             self._swipe = None
             self._decide = not activity.editing and self.swiping()  # куда тянут — решим по первым пикселям
             self._press_at = time.monotonic()
@@ -1956,6 +1891,9 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             if config.section("app").get("locked", False) and not activity.editing:
                 return  # «Закрепить» в каталоге — виджет стоит на месте
             pos = event.globalPosition().toPoint() - self._drag
+            if not self._moved and (event.globalPosition().toPoint() - self._press[0]).manhattanLength() < 5:
+                return
+            self._moved = True
             self.move(pos if event.modifiers() & Qt.AltModifier else self.snap(pos))  # Alt — без магнита
 
     def snap(self, pos):
@@ -1987,6 +1925,8 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         return pos + QPoint(dx if abs(dx) <= SNAP_DIST else 0, dy if abs(dy) <= SNAP_DIST else 0)
 
     def mouseReleaseEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            return
         if getattr(self, "_slider", False):
             self._slider = False
             self.grab_end(event.position() / self.scale())
@@ -2001,9 +1941,10 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         if self._drag is not None:
             self._drag = None
             start, local = getattr(self, "_press", (None, None))
-            if start is not None and (event.globalPosition().toPoint() - start).manhattanLength() < 5:
+            if not self._moved and start is not None and (event.globalPosition().toPoint() - start).manhattanLength() < 5:
                 self.tap(local)  # не тащили — это нажатие
                 return
+            self.keep_on_screen(save=False)
             self.cfg["x"], self.cfg["y"] = self.x(), self.y()
             config.save()
             self._shed_last = None
@@ -2047,7 +1988,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
 
     def shape(self):
         name = self.cfg.get("shape")
-        return name if name in self.SHAPES else next(iter(self.SHAPES), "")
+        return name if isinstance(name, str) and name in self.SHAPES else next(iter(self.SHAPES), "")
 
     def apply_shape(self):
         if self.SHAPES:
@@ -2079,12 +2020,10 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         self.rebuild()
 
     def closeEvent(self, event):
-        # Закрыть виджет «снаружи» (Alt+F4, когда фокус на виджете, особенно внутри рабочего стола) — нельзя:
-        # виджет пропадал без следа (в журнале — «закрыт виджет analog»). Выключают его в каталоге или «Скрыть».
-        if self.keep_bottom and event.spontaneous() and not QApplication.closingDown()                 and not getattr(self, "preview", False):
-            event.ignore()
-            return
         self.placed = False
+        self._drag = None
+        self.hover.stop()
+        self.wall_timer.stop()
         activity._widgets = None
         if getattr(self, "_bd", None):
             self._bd.destroy()

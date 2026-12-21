@@ -17,7 +17,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 
 from lang import tr
 
-REPO = "Hirtou/liquid-desktop"
+REPO = "sscoob/liquid-desktop-scoob"
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
 SETUP = "LiquidDesktop-setup.exe"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -30,7 +30,7 @@ def local_build():
     try:
         with open(LOCAL, encoding="utf-8-sig") as f:
             return str(json.load(f)["build"])
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
@@ -83,6 +83,9 @@ class Updater(QObject):
             assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
             if SETUP not in assets or "version.json" not in assets:
                 print("обновления: в последнем релизе нет установщика или version.json", flush=True)
+                return
+            if not all(assets[key].startswith(f"https://github.com/{REPO}/releases/download/")
+                       for key in (SETUP, "version.json")):
                 return
             remote = str(json.loads(_get(assets["version.json"]))["build"])
             print(f"обновления: у нас {self.build}, на GitHub {remote} ({rel.get('tag_name')})", flush=True)
@@ -141,7 +144,7 @@ class Updater(QObject):
                     if total and (p := got * 100 // total) != last:
                         last = p
                         self.progress.emit(p)
-            if total and got != total:
+            if not got or (total and got != total):
                 raise OSError("incomplete")
             os.replace(path + ".part", path)
             self.downloaded.emit(path)
@@ -160,6 +163,10 @@ class Updater(QObject):
 
     def run_setup(self, path):
         # установщик сам закроет остров и запустит виджеты заново; себя закрываем сразу
-        subprocess.Popen([path, "/SILENT", "/SUPPRESSMSGBOXES", "/NOCANCEL", "/NORESTART"],
-                         creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+        try:
+            subprocess.Popen([path, "/SILENT", "/SUPPRESSMSGBOXES", "/NOCANCEL", "/NORESTART"],
+                             creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+        except OSError as err:
+            self.on_failed(str(err))
+            return
         self.quit_app()

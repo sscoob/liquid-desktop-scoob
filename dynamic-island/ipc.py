@@ -19,7 +19,7 @@ _k = ctypes.WinDLL("kernel32", use_last_error=True)
 _k.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
 _k.WaitNamedPipeW.restype = ctypes.c_int
 
-ERROR_FILE_NOT_FOUND = 2
+ERROR_SEM_TIMEOUT = 121
 ERROR_PIPE_BUSY = 231
 
 
@@ -31,7 +31,7 @@ def alive(name):
     """Запущен ли сосед (его канал есть). Занят другим подключением — тоже жив."""
     if _k.WaitNamedPipeW(pipe(name), 1):
         return True
-    return ctypes.get_last_error() != ERROR_FILE_NOT_FOUND
+    return ctypes.get_last_error() in (ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT)
 
 
 def send(name, data):

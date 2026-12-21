@@ -7,7 +7,7 @@ from lang import tr
 import os
 
 for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):  # numpy без лишнего пула потоков
-    os.environ.setdefault(_var, "1")
+    os.environ[_var] = "1"
 
 # Автозапуск двойной: задача Планировщика (сразу при входе) и запись Run (запасная, Windows запускает её позже).
 # Копия из автозапуска, которая видит, что программа уже запущена или ещё запускается, выходит здесь — до
@@ -15,12 +15,13 @@ for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):  # n
 # через несколько секунд загрузки — при старте Windows вторая проскакивала, и работали две копии друг на друге.
 import ctypes as _ct  # noqa: E402
 import sys as _sys  # noqa: E402
+MUTEX = r"Local\LiquidDesktopScoob.Island"
 _EARLY = None
 if "--cmd" not in _sys.argv and "--restart" not in _sys.argv:
     _k = _ct.WinDLL("kernel32", use_last_error=True)
     _k.CreateMutexW.restype = _ct.c_void_p
     _k.CreateMutexW.argtypes = [_ct.c_void_p, _ct.c_bool, _ct.c_wchar_p]
-    _EARLY = _k.CreateMutexW(None, False, r"Local\LiquidDesktop.Island")
+    _EARLY = _k.CreateMutexW(None, False, MUTEX)
     if _ct.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
         _sys.exit(0)
 
@@ -40,9 +41,9 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon  # noqa: E402
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-SERVER = "DynamicIsland-Fluid"
+SERVER = "LiquidDesktopScoob-Island"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-RUN_NAME = "DynamicIsland"
+RUN_NAME = "LiquidDesktopScoobIsland"
 STOPPED = os.path.join(ROOT, "stopped")  # остров закрыли через «Выход» — виджеты его не поднимают
 
 
@@ -99,7 +100,6 @@ def set_autostart(on):
 
 
 _INSTANCE = None
-MUTEX = "Local\\LiquidDesktop.Island"
 
 
 def claim_instance(name):
@@ -120,6 +120,8 @@ def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationDisplayName(tr("Динамический остров"))
+    if sys.argv[-1] == "--cmd":
+        return
     app.setFont(QFont("Segoe UI", 10))
     cmd = sys.argv[sys.argv.index("--cmd") + 1] if "--cmd" in sys.argv else ""
     if "--restart" in sys.argv:  # перезапуск (смена языка): подождать, пока прошлая копия закроется
@@ -135,6 +137,8 @@ def main():
                 break
             ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(_INSTANCE))
             time.sleep(0.1)
+        else:
+            return  # Previous instance still owns the mutex.
     else:
         first = claim_instance(MUTEX)
         # другая копия ещё загружается — сервер появится позже: команду ждём до 20 с, без команды просто выходим
@@ -198,7 +202,8 @@ def main():
         app.quit()
 
     server.newConnection.connect(on_command)
-    server.listen(SERVER)
+    if not server.listen(SERVER):
+        applog.warn(f"IPC {SERVER}: {server.errorString()}")
     try:
         os.remove(STOPPED)
     except OSError:

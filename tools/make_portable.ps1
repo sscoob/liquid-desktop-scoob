@@ -75,7 +75,7 @@ Set-Content (Join-Path $Out "Start Dynamic Island.bat") -Encoding ascii -Value @
 # 5. Build number (the installed app compares it with the release to offer updates) and icon
 #    Номер сборки (установленная версия сверяет его с релизом) и значок
 $BuildId = Get-Date -Format "yyyyMMdd.HHmm"
-$VersionJson = '{"build": "' + $BuildId + '"}'
+$VersionJson = '{"version":"0.1.0","build": "' + $BuildId + '"}'
 Set-Content (Join-Path $Out "version.json") -Encoding ascii -Value $VersionJson
 Set-Content (Join-Path $Build "version.json") -Encoding ascii -Value $VersionJson
 py -3.12 (Join-Path $PSScriptRoot "make_ico.py") (Join-Path $Out "liquid.ico")

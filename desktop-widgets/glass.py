@@ -67,13 +67,13 @@ class _MONITORINFO(ctypes.Structure):
 
 
 def exclude_from_capture(hwnd):
-    """Окно не попадает в снимки экрана — значит, можно снимать то, что под ним."""
+    """Explicit opt-out from display capture."""
     return bool(user32.SetWindowDisplayAffinity(hwnd, 0x11))  # WDA_EXCLUDEFROMCAPTURE
 
 
 def include_in_capture(hwnd):
-    """Окно снова видно на скриншотах (и в нашем снимке экрана тоже)."""
-    user32.SetWindowDisplayAffinity(hwnd, 0)  # WDA_NONE
+    """Allow capture by screen-sharing apps."""
+    return bool(user32.SetWindowDisplayAffinity(hwnd, 0))  # WDA_NONE
 
 
 def refresh_timezone():
@@ -130,7 +130,8 @@ def clear_backdrop(hwnd):
 def round_region(hwnd, x, y, w, h, radius):
     """Окно видно (и размыто) только в скруглённом прямоугольнике — физические пиксели окна."""
     rgn = gdi32.CreateRoundRectRgn(x, y, x + w + 1, y + h + 1, 2 * radius, 2 * radius)
-    user32.SetWindowRgn(hwnd, rgn, True)  # регион теперь принадлежит окну — удалять не надо
+    if rgn and not user32.SetWindowRgn(hwnd, rgn, True):
+        gdi32.DeleteObject(rgn)  # Windows takes ownership only on success.
 
 
 class Backdrop:
@@ -355,36 +356,6 @@ def foreground():
     return "fullscreen"
 
 
-def _grab_parts(x, y, w, h, parts):
-    """Один BitBlt куска экрана (x, y, w, h — физ. пиксели); parts — [((x0, y0, x1, y1), fn), ...]:
-    каждому куску внутри снимка — своя обработка fn(BGRA-вид (h, w, 4)), пока память снимка жива.
-    fn=None — кусок как RGB-массив (h, w, 3)."""
-    sdc = user32.GetDC(None)
-    mdc = gdi32.CreateCompatibleDC(sdc)
-    bmi = _BMI(ctypes.sizeof(_BMI), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
-    bits = ctypes.c_void_p()
-    bmp = gdi32.CreateDIBSection(mdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
-    old = gdi32.SelectObject(mdc, bmp)
-    try:
-        gdi32.BitBlt(mdc, 0, 0, w, h, sdc, x, y, 0x00CC0020)  # SRCCOPY
-        buf = np.ctypeslib.as_array(ctypes.cast(bits, ctypes.POINTER(ctypes.c_uint8)), (h, w, 4))
-        out = []
-        for (x0, y0, x1, y1), fn in parts:
-            view = buf[y0 - y:y1 - y, x0 - x:x1 - x]
-            out.append(fn(view) if fn else view[..., 2::-1].copy())  # копия: память снимка ниже освобождаем
-        return out
-    finally:
-        gdi32.SelectObject(mdc, old)
-        gdi32.DeleteObject(bmp)
-        gdi32.DeleteDC(mdc)
-        user32.ReleaseDC(None, sdc)
-
-
-def _grab(x, y, w, h):
-    """Кусок экрана (физ. пиксели) -> массив (h, w, 3) RGB."""
-    return _grab_parts(x, y, w, h, [((x, y, x + w, y + h), None)])[0]
-
-
 def _shrink(bgra, w, h):
     """BGRA-кусок снимка -> RGB (h, w, 3) уменьшенный силами Qt (сглаженно), без перевода в RGB целиком:
     в памяти Windows BGRA — это QImage.Format_RGB32 как есть."""
@@ -400,12 +371,6 @@ def small_size(W, H):
     return W // BLUR_SCALE, H // BLUR_SCALE
 
 
-# Цена BitBlt с экрана (замер, 1080p, Windows 11): ~5 мс на сам вызов (DWM отдаёт кадр) + ~6.5 мс
-# на каждый миллион пикселей. Отсюда выбор: один общий снимок или по снимку на карточку.
-BLT_CALL_MS = 5.0
-BLT_MPX_MS = 6.5
-
-
 def capture_rect(win, inset, w, h, dpr):
     """Где на экране (физ. пиксели) лежит то, что под карточкой, с запасом PAD."""
     W, H = w + 2 * PAD, h + 2 * PAD
@@ -413,43 +378,8 @@ def capture_rect(win, inset, w, h, dpr):
             round(W * dpr), round(H * dpr), W, H)
 
 
-def capture_many(monitor, rects):
-    """Несколько кусков экрана одного монитора -> для каждого уменьшенная копия (см. small_size), из неё
-    render и считает стекло: полный размер стеклу не нужен (размывает в 4 раза меньшей), а на переводе
-    и хранении полного снимка уходило больше, чем на всё стекло. Одним общим снимком или каждый своим —
-    что дешевле по цене BitBlt (сам вызов дорогой, но и лишние пиксели между карточками не бесплатны)."""
-    clipped = []
-    for x, y, pw, ph, W, H in rects:
-        c = (max(x, monitor[0]), max(y, monitor[1]), min(x + pw, monitor[2]), min(y + ph, monitor[3]))
-        clipped.append(c if c[0] < c[2] and c[1] < c[3] else None)
-    jobs = []
-    for (x, y, pw, ph, W, H), c in zip(rects, clipped):
-        if c is None:
-            continue
-        pads = ((c[1] - y, y + ph - c[3]), (c[0] - x, x + pw - c[2]), (0, 0))
-
-        def fn(view, pads=pads, size=small_size(W, H)):
-            if any(a or b for a, b in pads):  # край карточки за экраном — дорисовать краевыми пикселями
-                view = np.pad(view, pads, mode="edge")
-            return _shrink(view, *size)
-        jobs.append((c, fn))
-    if not jobs:
-        return [None] * len(rects)
-    live = [c for c, _ in jobs]
-    ux0, uy0 = min(c[0] for c in live), min(c[1] for c in live)
-    ux1, uy1 = max(c[2] for c in live), max(c[3] for c in live)
-    cost = lambda area: BLT_CALL_MS + BLT_MPX_MS * area / 1e6
-    if cost((ux1 - ux0) * (uy1 - uy0)) <= sum(cost((c[2] - c[0]) * (c[3] - c[1])) for c in live):
-        shots = iter(_grab_parts(ux0, uy0, ux1 - ux0, uy1 - uy0, jobs))
-    else:
-        shots = iter(_grab_parts(c[0], c[1], c[2] - c[0], c[3] - c[1], [(c, fn)])[0] for c, fn in jobs)
-    return [None if c is None else next(shots) for c in clipped]
-
-
-def capture(win, monitor, inset, w, h, dpr, wpe=False):
-    """Что под одной карточкой, с запасом PAD; размер в логических пикселях."""
-    rect = capture_rect(win, inset, w, h, dpr)
-    return (capture_many_wpe if wpe else capture_many)(monitor, [rect])[0]
+def capture(win, monitor, inset, w, h, dpr):
+    return capture_many_wpe(monitor, [capture_rect(win, inset, w, h, dpr)])[0]
 
 
 # ---------- кадр Wallpaper Engine («видно в стримах») ----------
@@ -506,7 +436,9 @@ def _grab_window(hwnd, x, y, w, h):
     bmp = gdi32.CreateDIBSection(mdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
     old = gdi32.SelectObject(mdc, bmp)
     try:
-        if not gdi32.BitBlt(mdc, 0, 0, w, h, wdc, x, y, 0x00CC0020):  # SRCCOPY
+        if not (mdc and bmp and old and bits.value):
+            return None
+        if not gdi32.BitBlt(mdc, 0, 0, w, h, wdc, x, y, 0x00CC0020):
             return None
         return np.ctypeslib.as_array(ctypes.cast(bits, ctypes.POINTER(ctypes.c_uint8)), (h, w, 4)).copy()
     finally:
@@ -541,6 +473,7 @@ def _desk_frame():
     dib = _DESK["dib"]
     if dib is None or dib[0] != (w, h):
         if dib is not None:
+            _DESK.update(dib=None, arr=None)
             gdi32.SelectObject(dib[1], dib[3])
             gdi32.DeleteObject(dib[2])
             gdi32.DeleteDC(dib[1])
@@ -551,6 +484,14 @@ def _desk_frame():
         bits = ctypes.c_void_p()
         bmp = gdi32.CreateDIBSection(mdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
         old = gdi32.SelectObject(mdc, bmp)
+        if not (mdc and bmp and old and bits.value):
+            if old:
+                gdi32.SelectObject(mdc, old)
+            if bmp:
+                gdi32.DeleteObject(bmp)
+            if mdc:
+                gdi32.DeleteDC(mdc)
+            return None, (0, 0)
         view = np.ctypeslib.as_array(ctypes.cast(bits, ctypes.POINTER(ctypes.c_uint8)), (h, w, 4))
         dib = _DESK["dib"] = ((w, h), mdc, bmp, old, view)
     pw_ = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, _VP, wt.UINT)(("PrintWindow", user32))
@@ -613,8 +554,6 @@ def capture_many_wpe(monitor, rects):
             bgra = desk_part(x, y, pw, ph, monitor)
             if bgra is not None and int(bgra[::7, ::7, :3].max()) < 6:
                 bgra = None
-            if bgra is None:
-                DESK_FAIL["seen"] = time.monotonic()  # и так не вышло — чистый кадр стола (core.Activity.clean_frame)
         if bgra is None:
             out.append(None)
             continue
@@ -665,7 +604,10 @@ class Wallpaper:
 
     def changed(self):
         path = _wallpaper_path()
-        mtime = os.path.getmtime(path) if path else 0
+        try:
+            mtime = os.path.getmtime(path) if path else 0
+        except OSError:
+            path, mtime = "", 0
         key = (path, mtime, _reg(r"Control Panel\Desktop", "WallpaperStyle", "10"))
         if key != self.key:
             self.key = key
@@ -708,50 +650,6 @@ wallpaper = Wallpaper()
 
 _WPE_CFG = {"key": None, "files": {}, "at": 0.0, "exe": None}
 WPE_DARK = {"seen": 0.0}  # когда кадр из окна живых обоев последний раз пришёл чёрным (сцена на DirectX)
-DESK_FAIL = {"seen": 0.0}  # когда и снимок окна рабочего стола не дал кадра
-# Чистые кадры стола без наших окон (номер монитора -> (RGB в логических пикселях, когда снят, превью обоев)):
-# виджеты на долю секунды прячутся от снимков, кадр снимается целиком. Превью у Wallpaper Engine — только
-# середина экрана, и у крайних виджетов под стеклом был ровный цвет вместо обоев (01.12.2026)
-CLEAN = {}
-
-
-def desktop_clear(rect):
-    """На мониторе rect (l, t, r, b, физ. пиксели) не видно чужих окон — только рабочий стол (и наши окна).
-    Иначе чистый кадр снял бы игру или браузер вместо обоев. Мелочь (меньше 3% экрана) и окна-панели не в счёт."""
-    l, t, r, b = rect
-    area = max(1, (r - l) * (b - t))
-    me = os.getpid()
-    pid = wt.DWORD()
-    cls = ctypes.create_unicode_buffer(64)
-    busy = []
-
-    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
-    def each(h, _):
-        if not user32.IsWindowVisible(h) or user32.IsIconic(h):
-            return True
-        user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
-        if pid.value == me:
-            return True
-        user32.GetClassNameW(h, cls, 64)
-        if cls.value in DESKTOP_CLASSES or cls.value in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd") \
-                or cls.value.startswith("WPEDesktop"):
-            return True
-        if user32.GetWindowLongW(h, -20) & 0x80:  # WS_EX_TOOLWINDOW — остров, всплывашки
-            return True
-        cloak = wt.DWORD()
-        _dwm.DwmGetWindowAttribute(wt.HWND(h), 14, ctypes.byref(cloak), 4)
-        if cloak.value:
-            return True
-        wr = wt.RECT()
-        user32.GetWindowRect(h, ctypes.byref(wr))
-        iw = min(r, wr.right) - max(l, wr.left)
-        ih = min(b, wr.bottom) - max(t, wr.top)
-        if iw > 0 and ih > 0 and iw * ih > 0.03 * area:
-            busy.append(h)
-            return False
-        return True
-    user32.EnumWindows(each, 0)
-    return not busy
 
 
 def wpe_preview(index):
@@ -839,17 +737,13 @@ def from_wallpaper(screen_geo, card, index=None):
     """Кусок обоев под карточкой с запасом PAD (логические пиксели, QRect). index — номер монитора: если
     запущены живые обои, берём превью их обоев на этом мониторе (иначе стекло было бы в цветах обоев Windows,
     которых под живыми не видно)."""
-    clean = CLEAN.get(index) if index is not None else None
-    if clean is not None and clean[0].shape[:2] == (screen_geo.height(), screen_geo.width()):
-        arr = clean[0]
-        return _crop(arr, card.x() - screen_geo.x() - PAD, card.y() - screen_geo.y() - PAD,
-                     card.width() + 2 * PAD, card.height() + 2 * PAD)
     path = wpe_preview(index) if index is not None and live_wallpaper_running() else ""
     if path:
-        if path not in _wpe_prev:
+        preview = _wpe_prev.get(path)
+        if preview is None:
             _wpe_prev.clear()
-            _wpe_prev[path] = WpePreview(path)
-        arr = _wpe_prev[path].for_screen(screen_geo.width(), screen_geo.height())
+            preview = _wpe_prev[path] = WpePreview(path)
+        arr = preview.for_screen(screen_geo.width(), screen_geo.height())
     else:
         arr = wallpaper.for_screen(screen_geo.width(), screen_geo.height())
     return _crop(arr, card.x() - screen_geo.x() - PAD, card.y() - screen_geo.y() - PAD,
@@ -1324,7 +1218,7 @@ def desktop_window():
     # (Wallpaper Engine, Lively), Windows до 24H2 переносит ярлыки из Progman в отдельное окно WorkerW,
     # а обои кладёт между ними. Со старым окном в памяти виджеты вставали ПОД обои — и пропадали.
     h, now = _desktop["hwnd"], time.monotonic()
-    if h and now - _desktop.get("at", 0.0) < 1.0:
+    if h and now - _desktop.get("at", 0.0) < 1.0 and user32.IsWindow(h):
         return h
     _desktop["at"] = now
     if h and user32.IsWindow(h) and user32.FindWindowExW(h, None, "SHELLDLL_DefView", None):
@@ -1358,10 +1252,10 @@ def desktop_over(hwnd):
 def above_desktop(own):
     """Куда вставить окно own, чтобы оно было прямо над рабочим столом (для SetWindowPos/WINDOWPOS):
     окно, которое сейчас над рабочим столом (мы встанем под ним); -1 — own и так прямо над ним;
-    HWND_BOTTOM (1) — рабочий стол не нашёлся."""
+    Keep the existing order while Explorer is restarting."""
     desk = desktop_window()
     if not desk:
-        return 1
+        return -1
     prev = user32.GetWindow(desk, 3)  # GW_HWNDPREV — кто над рабочим столом
     if not prev:
         return 0  # рабочий стол сверху всех (так не бывает) — тогда HWND_TOP

@@ -6,7 +6,7 @@ import os
 # numpy считает поэлементно, матрицы не перемножает — пул потоков OpenBLAS ему не нужен, а без этого
 # он при импорте заводит поток на каждое ядро и резервирует ~350 МБ памяти. Ставить до импорта numpy.
 for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
-    os.environ.setdefault(_var, "1")
+    os.environ[_var] = "1"
 
 # Автозапуск двойной: задача Планировщика (сразу при входе) и запись Run (запасная, Windows запускает её позже).
 # Копия из автозапуска, которая видит, что программа уже запущена или ещё запускается, выходит здесь — до
@@ -14,18 +14,20 @@ for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
 # через несколько секунд загрузки — при старте Windows вторая проскакивала, и работали две копии друг на друге.
 import ctypes as _ct  # noqa: E402
 import sys as _sys  # noqa: E402
+MUTEX = r"Local\LiquidDesktopScoob.Widgets"
 _EARLY = None
 if "--tray" in _sys.argv and "--cmd" not in _sys.argv and "--restart" not in _sys.argv:
     _k = _ct.WinDLL("kernel32", use_last_error=True)
     _k.CreateMutexW.restype = _ct.c_void_p
     _k.CreateMutexW.argtypes = [_ct.c_void_p, _ct.c_bool, _ct.c_wchar_p]
-    _EARLY = _k.CreateMutexW(None, False, r"Local\LiquidDesktop.Widgets")
+    _EARLY = _k.CreateMutexW(None, False, MUTEX)
     if _ct.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
         _sys.exit(0)
 
 import ctypes
 import ctypes.wintypes
 import hashlib
+import math
 import json
 import sys
 import threading
@@ -96,7 +98,7 @@ QScrollBar::handle:vertical:hover { background: rgba(128,128,140,170); }
 QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page { height: 0; background: none; }
 """
 GWL_STYLE, WS_MINIMIZEBOX, WS_SYSMENU = -16, 0x00020000, 0x00080000
-APP_ID = "Liquid.DesktopWidgets"  # своё имя для панели задач (значок не от Python)
+APP_ID = "LiquidDesktopScoob.Widgets"  # своё имя для панели задач (значок не от Python)
 
 
 def make_icon():
@@ -1314,6 +1316,7 @@ class StagePreview(Preview):
         old = getattr(self, "final", None)
         self.release()
         self.cls = cls
+        self.card_wh = None
         self.shown = self.final = self.pix = self.bg = self.dst = None
         self.key = None
         self.spring(old)
@@ -1584,8 +1587,8 @@ class Catalog(DesktopWidget):
         head.addWidget(support_btn, alignment=Qt.AlignTop)
         head.addSpacing(6)
         bug_btn = TitleButton("bug", tr("Сообщить о баге"))
-        bug_btn.setToolTip(tr("Сообщить о баге") + "\n" + tr("Откроет наш Telegram-канал — напиши в комментариях, что случилось."))
-        bug_btn.clicked.connect(lambda: self.report_bug(bug_btn))
+        bug_btn.setToolTip(tr("Сообщить на GitHub"))
+        bug_btn.clicked.connect(bugreport.open_issue)
         head.addWidget(bug_btn, alignment=Qt.AlignTop)
         head.addSpacing(6)
         minimize = TitleButton("min")
@@ -1713,22 +1716,16 @@ class Catalog(DesktopWidget):
         r = add(grid, r, tr("Игровой режим"), self.game_pause, game_tip,
                 tr("В игре и видео на весь экран виджеты замирают"))
         self.on_shots = Switch()
-        self.on_shots.set_quiet(bool(app.get("on_screenshots")))
+        self.on_shots.set_quiet(bool(app.get("on_screenshots", True)))
         self.on_shots.toggled.connect(self.set_on_screenshots)
         r = add(grid, r, tr("Видно в стримах и на скриншотах"), self.on_shots,
-                tr("Обычно виджеты прячутся от снимков экрана — так живое стекло видит, что под ним;\n"
-                   "при PrtSc и Win+Shift+S они показываются сами.\n"
-                   "Включи, чтобы их было видно в демонстрации экрана Discord, OBS, «Ножницах» и записи экрана.\n"
-                   "Тогда стекло берётся из обоев или кадра Wallpaper Engine (окна под виджетом не просвечивают).\n"
-                   "У острова — свой такой тумблер: «Остров» → «Вид»."),
+                tr("Виджеты видны при показе всего экрана. Для острова есть отдельная настройка."),
                 tr("Демонстрация в Discord, OBS, «Ножницы»"))
         self.streams_auto = Switch()
         self.streams_auto.set_quiet(bool(app.get("streams_auto", False)))
         self.streams_auto.toggled.connect(self.set_streams_auto)
         r = add(grid, r, tr("Только пока открыт OBS"), self.streams_auto,
-                tr("«Видно в стримах» включается само, пока запущен OBS, Streamlabs, XSplit, Twitch Studio или vMix.\n"
-                   "Без них — обычный живой акрил: быстрее и легче для процессора,\n"
-                   "с «Повышенным обновлением» — до 60 кадров. Действует и на остров."),
+                tr("Показывать виджеты и остров только при запущенном OBS, Streamlabs, XSplit, Twitch Studio или vMix. Для Discord оставь выключенным."),
                 tr("Стримы — только когда открыт OBS"))
         left.addWidget(box)
 
@@ -2213,12 +2210,12 @@ class Catalog(DesktopWidget):
         if not getattr(self, "_sized", False):  # размер — как растянули в прошлый раз, впервые — по карточкам
             self._sized = True
             g = self.screen().availableGeometry()
-            if "w" in self.cfg:
+            if all(type(self.cfg.get(k)) is int and self.cfg[k] > 0 for k in ("w", "h")):
                 self.resize(min(self.cfg["w"], g.width()), min(self.cfg["h"], g.height()))
             else:
                 self.adjustSize()
                 self.resize(self.width(), min(g.height() - 40, self.height() + self.scroll_want - self.scroll.height()))
-        if "x" not in self.cfg:  # первый раз — по центру экрана
+        if "x" not in self.cfg or not self.seen_on_screen(self.frameGeometry()):
             self.move(self.screen().availableGeometry().center() - self.rect().center())
         if not self.isVisible():
             # прозрачным — ещё ДО показа: окно с прозрачностью Windows при повторном показе сперва выводит
@@ -2286,9 +2283,10 @@ class Catalog(DesktopWidget):
             self.set_editing(False)  # закрыли окно — виджеты обратно под ярлыки
         # последний кадр окна — прозрачный: при следующем показе Windows сперва выводит именно его.
         # Прозрачность применяется только с отрисовкой — поэтому repaint() сразу, до hide()
+        if hasattr(self, "fade"):
+            self.fade.stop()
         self.setWindowOpacity(0.0)
         self.repaint()
-        QApplication.processEvents()
         self.hide()
         if self.tray and not self.told_tray:
             self.told_tray = True
@@ -2424,16 +2422,12 @@ class Catalog(DesktopWidget):
     def set_streams_auto(self, on):
         config.section("app")["streams_auto"] = bool(on)
         config.save()
-        for w in QApplication.topLevelWidgets():
-            if isinstance(w, DesktopWidget) and w.isVisible():
-                w.setup_capture()
+        activity.update_capture_visibility()
 
     def set_on_screenshots(self, on):
         config.section("app")["on_screenshots"] = on
         config.save()
-        for w in QApplication.topLevelWidgets():
-            if isinstance(w, DesktopWidget) and w.isVisible():
-                w.setup_capture()
+        activity.update_capture_visibility()
 
     # ---------- виджеты ----------
 
@@ -2753,7 +2747,7 @@ class Catalog(DesktopWidget):
         note = QLabel(tr("Сборка {}").format(build) if build else tr("Запущено из исходников"), objectName="dim")
         note.setStyleSheet("font-size: 12px;")
         lay.addWidget(note)
-        for text, fn in ((tr("Сообщить о баге"), bugreport.report_telegram), (tr("Поддержать автора"), bugreport.support)):
+        for text, fn in ((tr("Сообщить о баге"), bugreport.open_issue), (tr("Поддержать автора"), bugreport.support)):
             b = PillButton(text)
             b.clicked.connect(lambda _=False, f=fn: f())
             lay.addWidget(b)
@@ -2822,7 +2816,8 @@ class Catalog(DesktopWidget):
         cls = self.picked
         on = self.is_on(cls)
         inst = self.instances.get(cls.key)
-        state = (cls.key, on, id(inst), tuple(sorted(self.instances)), skins.version)
+        state = (cls.key, on, id(inst), tuple(sorted(self.instances)), skins.version,
+                 config.section(cls.key).get("shape"), getattr(self.stage.preview, "card_wh", None))
         if state == self._gal_state:
             return
         self._gal_state = state
@@ -2854,17 +2849,22 @@ class Catalog(DesktopWidget):
 
     def fill_facts(self, cls, inst):
         """Плитки под сценой: размер в клетках сетки, группа, копии или автор мода, сколько уже на столе."""
-        shapes = getattr(cls, "SHAPES", {}) or {}
-        cfg = config.section(cls.key)
-        wh = None
-        if shapes:
-            wh = shapes[cfg.get("shape") if cfg.get("shape") in shapes else next(iter(shapes))][1]
-        elif inst is not None:
-            wh = (inst.card().width(), inst.card().height())
-        else:
-            wh = getattr(self.stage.preview, "card_wh", None) if self.stage.preview.cls is cls else None
+        # SHAPES also holds row counts, font options and None. Prefer measured sizes.
+        preview = self.stage.preview
+        wh = getattr(preview, "card_wh", None) if preview.cls is cls else None
+        if inst is not None:
+            wh = inst.card().size().toTuple()
+        elif not wh:
+            shapes = getattr(cls, "SHAPES", None) or {}
+            if shapes:
+                shape = config.section(cls.key).get("shape")
+                entry = shapes.get(shape) if isinstance(shape, str) else None
+                entry = entry or next(iter(shapes.values()))
+                if isinstance(entry, (tuple, list)) and len(entry) == 2:
+                    wh = entry[1]
         facts = []
-        if wh:
+        if (isinstance(wh, (list, tuple)) and len(wh) == 2
+                and all(type(v) is int and v > 0 for v in wh)):
             cells = lambda v: max(1, round((v + core.GAP) / (core.CELL + core.GAP)))  # noqa: E731
             facts.append((f"{cells(wh[0])}×{cells(wh[1])}", tr("Размер")))
         facts.append((self.group_of.get(cls.key, ""), tr("Группа")))
@@ -2911,7 +2911,8 @@ class Catalog(DesktopWidget):
         shapes = getattr(cls, "SHAPES", {}) or {}
         if len(shapes) >= 2:
             card, lay = section_card(tr("Вид"))
-            cur = cfg.get("shape") if cfg.get("shape") in shapes else next(iter(shapes))
+            shape = cfg.get("shape")
+            cur = shape if isinstance(shape, str) and shape in shapes else next(iter(shapes))
             seg = Segmented([(n, t) for n, (t, _) in shapes.items()], cur)
             seg.changed.connect(lambda n, c=cls: self.set_widget_shape(c, n))
             lay.addWidget(seg)
@@ -3017,7 +3018,7 @@ class Catalog(DesktopWidget):
 
     def after_action(self):
         """Пункт виджета что-то поменял (вид, город…) — превью и настройки обновить."""
-        self._set_key = None
+        self._set_key = self._gal_state = None
         QTimer.singleShot(300, self.gallery_sync)
         QTimer.singleShot(300, self.refresh_previews)
 
@@ -3028,7 +3029,7 @@ class Catalog(DesktopWidget):
         else:
             config.section(cls.key)["shape"] = name
             config.save()
-        self._set_key = None
+        self._set_key = self._gal_state = None
         self.gallery_sync()
         self.refresh_previews()
 
@@ -3046,9 +3047,11 @@ class Catalog(DesktopWidget):
         w = self.instances.get(self.picked.key)
         if w is None or not w.isVisible():
             return
-        steps = [0.25, 1.0, 0.25, 1.0, 0.25, 1.0]
-        for i, op in enumerate(steps):
-            QTimer.singleShot(180 * i, lambda o=op, w=w: w.setWindowOpacity(o) if w.isVisible() else None)
+        # A second request replaces the animation. Closing the widget cancels it.
+        pulse = QPropertyAnimation(w, b"windowOpacity", w, duration=360, startValue=1.0, endValue=1.0)
+        pulse.setKeyValueAt(0.5, 0.4)
+        pulse.setLoopCount(3)
+        pulse.start(QPropertyAnimation.DeleteWhenStopped)
 
     def closed(self, w):
         if self.quitting:
@@ -3069,9 +3072,6 @@ class Catalog(DesktopWidget):
             if switch.isChecked():
                 switch.toggle()
         self.refresh_counts()
-
-    def report_bug(self, button):
-        bugreport.report_telegram()
 
     def quit(self):
         self.quitting = True
@@ -3237,7 +3237,7 @@ class SetWindow(DesktopWidget):
         card.switch.set_quiet(key in self.catalog.instances)
         self.update_size()
         if self.isVisible():
-            QTimer.singleShot(0, lambda: card.preview.refresh(bool(self.dark)))
+            QTimer.singleShot(0, card, lambda: card.preview.refresh(bool(self.dark)))
         return card
 
     def remove_card(self, key):
@@ -3296,7 +3296,7 @@ class SetWindow(DesktopWidget):
 
 
 LOG_PATH = os.path.join(ROOT, "widgets.log")
-SERVER = "DesktopWidgets-Liquid"
+SERVER = "LiquidDesktopScoob-Widgets"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
@@ -3349,7 +3349,7 @@ def already_running():
 def autostart_enabled():
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
-            winreg.QueryValueEx(k, "DesktopWidgets")
+            winreg.QueryValueEx(k, "LiquidDesktopScoobWidgets")
             return True
     except OSError:
         return False
@@ -3359,19 +3359,18 @@ def set_autostart(on):
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if on:
             pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-            winreg.SetValueEx(k, "DesktopWidgets", 0, winreg.REG_SZ,
+            winreg.SetValueEx(k, "LiquidDesktopScoobWidgets", 0, winreg.REG_SZ,
                               f'"{pyw}" "{os.path.join(ROOT, "main.py")}" --tray')  # при входе — без окна
         else:
             try:
-                winreg.DeleteValue(k, "DesktopWidgets")
+                winreg.DeleteValue(k, "LiquidDesktopScoobWidgets")
             except OSError:
                 pass
     # schtasks — отдельный процесс, ~0.2 с: в фоне, запуск программы не ждёт
     threading.Thread(target=_logon_task, args=(on,), daemon=True).start()
 
 
-TASK_NAME = "LiquidDesktop Widgets"
-MUTEX = r"Local\LiquidDesktop.Widgets"
+TASK_NAME = "LiquidDesktopScoob Widgets"
 
 
 def _logon_task(on):
@@ -3403,7 +3402,7 @@ def _logon_task(on):
     <WorkingDirectory>{escape(ROOT)}</WorkingDirectory></Exec></Actions>
 </Task>"""
         import tempfile
-        path = os.path.join(tempfile.gettempdir(), "liquid_desktop_task.xml")
+        path = os.path.join(tempfile.gettempdir(), "liquid_desktop_scoob_task.xml")
         with open(path, "w", encoding="utf-16") as f:
             f.write(xml)
         r = subprocess.run(["schtasks", "/Create", "/TN", TASK_NAME, "/XML", path, "/F"], capture_output=True,
@@ -3418,7 +3417,7 @@ def _logon_task(on):
         applog.error("main._logon_task", err)
 
 
-ISLAND_SERVER = "DynamicIsland-Fluid"
+ISLAND_SERVER = "LiquidDesktopScoob-Island"
 
 
 def island_launch():
@@ -3426,7 +3425,7 @@ def island_launch():
     Записи нет — автозапуск острова выключен; есть файл «stopped» рядом — остров закрыли через «Выход»."""
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
-            cmd = winreg.QueryValueEx(k, "DynamicIsland")[0]
+            cmd = winreg.QueryValueEx(k, "LiquidDesktopScoobIsland")[0]
     except OSError:
         return "нет записи автозапуска острова"
     parts = [p.strip('"') for p in cmd.split('" "')]
@@ -3479,26 +3478,48 @@ def apply_cfg(text):
     """Команда динамического острова (папка «остров» рядом с виджетами): поменять раздел настроек и перерисовать его виджет."""
     try:
         data = json.loads(text)
-        sec = config.section(data["section"])
-        for k, v in data["set"].items():
-            if v is None:
-                sec.pop(k, None)
+        name, changes = data["section"], data["set"]
+        if not isinstance(changes, dict) or not changes:
+            return
+        if name == "app" and set(changes) == {"skin"}:
+            skin = changes["skin"]
+            if skin is None or isinstance(skin, str) and skin in skins.SKINS:
+                core.set_skin(skin or "liquid")
+            return
+        if name not in ("timer", "focus"):
+            return
+        for key, value in changes.items():
+            if key in ("left", "end"):
+                if value is not None and not (type(value) in (float, int) and math.isfinite(value) and value >= 0):
+                    return
+            elif name == "focus" and key == "mode":
+                if value not in ("work", "break"):
+                    return
+            elif name == "focus" and key == "done":
+                if (not isinstance(value, dict) or not isinstance(value.get("day"), str)
+                        or type(value.get("count")) is not int or value["count"] < 0):
+                    return
             else:
-                sec[k] = v
-    except (ValueError, KeyError, TypeError, AttributeError):
+                return
+    except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
         return
+    sec = config.section(name)
+    for k, v in changes.items():
+        if v is None:
+            sec.pop(k, None)
+        else:
+            sec[k] = v
     config.save()
-    if data["section"] == "app" and "skin" in data["set"]:  # тема оформления — у всех виджетов сразу
-        core.set_skin(data["set"]["skin"] or "liquid")
-        return
     for w in QApplication.topLevelWidgets():
-        if getattr(w, "key", None) == data["section"]:
+        if getattr(w, "key", None) == name:
             if hasattr(w, "done_at"):
                 w.done_at = None
             w.update()
 
 
 def main():
+    if sys.argv[-1] == "--cmd":
+        return
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
     app = QApplication(sys.argv)
     app.setApplicationDisplayName(tr("Виджеты"))
@@ -3516,11 +3537,16 @@ def main():
                 break
             ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(_INSTANCE))
             time.sleep(0.1)
+        else:
+            return  # Previous instance still owns the mutex.
     elif already_running():
         return
     setup_log()  # после проверки: вторая копия (просит открыть окно и выходит) журнал не трогает
     _app = config.section("app")
-    skins.apply(_app.get("skin", "liquid"), _app.get("custom_skin"), skins.glow_size_of(_app, _app.get("skin", "liquid")))
+    skin = _app.get("skin", "liquid")
+    if not isinstance(skin, str) or skin not in skins.SKINS:
+        skin = _app["skin"] = "liquid"
+    skins.apply(skin, _app.get("custom_skin"), skins.glow_size_of(_app, skin))
     core.GLASS_HZ = 60 if _app.get("boost_refresh") else 30  # «Повышенное обновление»: 60 к/с
     glass.DESK_MAX_AGE = 0.02 if _app.get("boost_refresh") else 0.06
     applog.log_screens(app)
@@ -3583,7 +3609,8 @@ def main():
             catalog.open()
 
     server.newConnection.connect(on_connection)
-    server.listen(SERVER)
+    if not server.listen(SERVER):
+        applog.warn(f"IPC {SERVER}: {server.errorString()}")
     watch_island(app)
 
     # погода для пилюли острова: виджет «Погода» на столе обновляет её сам, без него — раз в 15 минут здесь

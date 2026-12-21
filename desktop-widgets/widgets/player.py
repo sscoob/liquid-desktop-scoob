@@ -273,10 +273,15 @@ class Media(QObject):
             return None
         from winrt.windows.storage.streams import Buffer, InputStreamOptions
         stream = await thumb.open_read_async()
-        buf = Buffer(stream.size)
-        await stream.read_async(buf, stream.size, InputStreamOptions.READ_AHEAD)
-        img = QImage.fromData(bytes(memoryview(buf))[:buf.length])
-        return None if img.isNull() else img
+        try:
+            size = stream.size
+            if not 0 < size <= 16 * 1024 * 1024:
+                return None
+            buf = await stream.read_async(Buffer(size), size, InputStreamOptions.READ_AHEAD)
+            img = QImage.fromData(bytes(memoryview(buf))[:buf.length])
+            return None if img.isNull() else img
+        finally:
+            stream.close()
 
     def command(self, name, value=None):
         """play / next / prev / shuffle / repeat / seek — из окна; выполняется в фоновом потоке."""
@@ -455,6 +460,8 @@ class PlayerWidget(DesktopWidget):
         threading.Thread(target=work, daemon=True).start()
 
     def on_next(self, key, item):
+        if key != self.like["key"]:
+            return
         self.next_up = (key, item) if item else None
         self.update()
 
@@ -577,7 +584,10 @@ class PlayerWidget(DesktopWidget):
                 api.set_liked(track_id, on)
             except Exception as _err:
                 applog.error("player.toggle_like.work", _err)
-                self.liked_ready.emit(key, track_id, not on)  # не вышло — вернуть как было
+                try:
+                    self.liked_ready.emit(key, track_id, not on)
+                except RuntimeError:  # closed during the request
+                    pass
         threading.Thread(target=work, daemon=True).start()
 
     def setup_spotify(self):
@@ -601,10 +611,14 @@ class PlayerWidget(DesktopWidget):
         def work():
             try:
                 api.login()
-                self.login_done.emit(None)
+                error = None
             except Exception as e:
                 applog.error("player.start_login.work", e)
-                self.login_done.emit(str(e))
+                error = str(e)
+            try:
+                self.login_done.emit(error)
+            except RuntimeError:  # closed during login
+                pass
         threading.Thread(target=work, daemon=True).start()
 
     def on_login(self, error):

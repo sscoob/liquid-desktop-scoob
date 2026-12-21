@@ -1,14 +1,29 @@
-"""Язык интерфейса: русский (как написано в коде) или перевод — lang_<код>.json рядом (en, uk, es).
-
-Выбирается в каталоге («Язык»), хранится в config.json -> app.lang. Читается один раз при запуске:
-подписи, собранные при запуске (меню, названия виджетов), тоже переводятся — поэтому смена языка = перезапуск.
-tr("Текст") -> перевод или сам текст, если перевода нет. Шаблоны с подстановкой: tr("сброс {} · {}").format(a, b).
-"""
+"""Shared translations. The island can override the widgets' language."""
 import json
 import os
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+
+
+def find_widgets_dir():
+    """Папка виджетов рядом с островом: «виджеты» или desktop-widgets (как в репозитории)."""
+    parent = os.path.dirname(ROOT)
+    for name in ("виджеты", "desktop-widgets", "widgets"):
+        if os.path.isfile(os.path.join(parent, name, "main.py")):
+            return os.path.join(parent, name)
+    return os.path.join(parent, "desktop-widgets")
+
+
 LANGS = (("ru", "Русский"), ("en", "English"), ("uk", "Українська"), ("es", "Español"))
+
+
+def _load(path):
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def system_lang():
@@ -26,22 +41,28 @@ def system_lang():
     return "ru" if primary in (0x19, 0x23, 0x3F, 0x40, 0x43, 0x28) else "en"
 
 
+def choose_language(*codes):
+    for code in codes:
+        if isinstance(code, str) and code in dict(LANGS):
+            return code
+    return system_lang()
+
+
 def _read_lang():
-    try:
-        with open(os.path.join(ROOT, "config.json"), encoding="utf-8-sig") as f:
-            return json.load(f).get("app", {}).get("lang") or system_lang()
-    except (OSError, ValueError):
-        return system_lang()
+    own = _load(os.path.join(ROOT, "config.json"))
+    override = None
+    if os.path.isfile(os.path.join(ROOT, "island.py")):
+        override = own.get("lang")
+        folder = own.get("widgets_dir")
+        if not isinstance(folder, str) or not folder:
+            folder = find_widgets_dir()
+        own = _load(os.path.join(folder, "config.json"))
+    app = own.get("app")
+    return choose_language(override, app.get("lang") if isinstance(app, dict) else None)
 
 
 LANG = _read_lang()
-EN = {}
-if LANG != "ru" and LANG in dict(LANGS):
-    try:
-        with open(os.path.join(ROOT, f"lang_{LANG}.json"), encoding="utf-8-sig") as f:
-            EN = json.load(f)
-    except (OSError, ValueError):
-        EN = {}
+EN = _load(os.path.join(ROOT, f"lang_{LANG}.json")) if LANG != "ru" and LANG in dict(LANGS) else {}
 
 
 def tr(text):

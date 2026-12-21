@@ -1,4 +1,4 @@
-﻿; Установщик Liquid Desktop (Inno Setup 6). Собирается из tools\make_portable.ps1, руками не нужно.
+﻿; Установщик Liquid Desktop Scoob (Inno Setup 6). Собирается из tools\make_portable.ps1, руками не нужно.
 ; Ставится в папку пользователя без прав администратора; обновление поверх сохраняет config.json.
 #ifndef Src
   #define Src "..\build\LiquidDesktop"
@@ -8,17 +8,17 @@
 #endif
 
 [Setup]
-AppId={{8F3B2C61-4E0A-4B7D-9A55-6C1E2D7F4A10}
-AppName=Liquid Desktop
-AppVersion=0.5.4 beta ({#Build})
-AppVerName=Liquid Desktop 0.5.4 beta
-AppPublisher=Hirtou
-AppPublisherURL=https://github.com/Hirtou/liquid-desktop
+AppId={{041097B1-ED58-4172-96FC-18825ED2F628}
+AppName=Liquid Desktop Scoob
+AppVersion=0.1.0 ({#Build})
+AppVerName=Liquid Desktop Scoob 0.1.0
+AppPublisher=sscoob
+AppPublisherURL=https://github.com/sscoob/liquid-desktop-scoob
 AppCopyright=(c) 2026 Hirtou - https://github.com/Hirtou
-AppSupportURL=https://github.com/Hirtou/liquid-desktop/issues
-AppUpdatesURL=https://github.com/Hirtou/liquid-desktop/releases
-DefaultDirName={localappdata}\Programs\LiquidDesktop
-DefaultGroupName=Liquid Desktop
+AppSupportURL=https://github.com/sscoob/liquid-desktop-scoob/issues
+AppUpdatesURL=https://github.com/sscoob/liquid-desktop-scoob/releases
+DefaultDirName={localappdata}\Programs\LiquidDesktopScoob
+DefaultGroupName=Liquid Desktop Scoob
 DisableProgramGroupPage=yes
 DisableDirPage=auto
 PrivilegesRequired=lowest
@@ -29,7 +29,7 @@ OutputDir=..\build
 OutputBaseFilename=LiquidDesktop-setup
 SetupIconFile={#Src}\liquid.ico
 UninstallDisplayIcon={app}\liquid.ico
-UninstallDisplayName=Liquid Desktop
+UninstallDisplayName=Liquid Desktop Scoob
 Compression=lzma2/max
 SolidCompression=yes
 LZMAUseSeparateProcess=yes
@@ -67,14 +67,14 @@ Type: files; Name: "{app}\dynamic-island\*.py"
 Source: "{#Src}\*"; DestDir: "{app}"; Excludes: "*.bat,config.json,*.log,__pycache__"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{userprograms}\Liquid Desktop\{cm:Widgets}"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\desktop-widgets\main.py"""; WorkingDir: "{app}\desktop-widgets"; IconFilename: "{app}\liquid.ico"
-Name: "{userprograms}\Liquid Desktop\{cm:Island}"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\dynamic-island\main.py"""; WorkingDir: "{app}\dynamic-island"; IconFilename: "{app}\liquid.ico"
-Name: "{userdesktop}\{cm:Widgets}"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\desktop-widgets\main.py"""; WorkingDir: "{app}\desktop-widgets"; IconFilename: "{app}\liquid.ico"; Tasks: desktopicons
-Name: "{userdesktop}\{cm:Island}"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\dynamic-island\main.py"""; WorkingDir: "{app}\dynamic-island"; IconFilename: "{app}\liquid.ico"; Tasks: desktopicons
+Name: "{userprograms}\Liquid Desktop Scoob\{cm:Widgets}"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\desktop-widgets\main.py"""; WorkingDir: "{app}\desktop-widgets"; IconFilename: "{app}\liquid.ico"
+Name: "{userprograms}\Liquid Desktop Scoob\{cm:Island}"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\dynamic-island\main.py"""; WorkingDir: "{app}\dynamic-island"; IconFilename: "{app}\liquid.ico"
+Name: "{userdesktop}\Liquid Desktop Scoob - {cm:Widgets}"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\desktop-widgets\main.py"""; WorkingDir: "{app}\desktop-widgets"; IconFilename: "{app}\liquid.ico"; Tasks: desktopicons
+Name: "{userdesktop}\Liquid Desktop Scoob - {cm:Island}"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\dynamic-island\main.py"""; WorkingDir: "{app}\dynamic-island"; IconFilename: "{app}\liquid.ico"; Tasks: desktopicons
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DesktopWidgets"; ValueData: """{app}\python\pythonw.exe"" ""{app}\desktop-widgets\main.py"" --tray"; Tasks: startwidgets
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DynamicIsland"; ValueData: """{app}\python\pythonw.exe"" ""{app}\dynamic-island\main.py"""; Tasks: startisland
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LiquidDesktopScoobWidgets"; ValueData: """{app}\python\pythonw.exe"" ""{app}\desktop-widgets\main.py"" --tray"; Tasks: startwidgets
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LiquidDesktopScoobIsland"; ValueData: """{app}\python\pythonw.exe"" ""{app}\dynamic-island\main.py"""; Tasks: startisland
 
 [Run]
 ; сразу после установки (и после обновления) — без галочек и вопросов: виджеты с открытым каталогом и остров
@@ -121,17 +121,17 @@ procedure DropTask;
 var
   Code: Integer;
 begin
-  Exec('powershell.exe', '-NoProfile -Command "$t = Get-ScheduledTask -TaskName ''LiquidDesktop Widgets'' -ErrorAction SilentlyContinue; ' +
+  Exec('powershell.exe', '-NoProfile -Command "$t = Get-ScheduledTask -TaskName ''LiquidDesktopScoob Widgets'' -ErrorAction SilentlyContinue; ' +
        'if ($t -and ($t.Actions | Where-Object { $_.Arguments -like ''*' + ExpandConstant('{app}') + '\*'' })) ' +
-       '{ Unregister-ScheduledTask -TaskName ''LiquidDesktop Widgets'' -Confirm:$false }"', '', SW_HIDE, ewWaitUntilTerminated, Code);
+       '{ Unregister-ScheduledTask -TaskName ''LiquidDesktopScoob Widgets'' -Confirm:$false }"', '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
   begin
-    DropRun('DesktopWidgets');
-    DropRun('DynamicIsland');
+    DropRun('LiquidDesktopScoobWidgets');
+    DropRun('LiquidDesktopScoobIsland');
     DropTask;
   end;
 end;

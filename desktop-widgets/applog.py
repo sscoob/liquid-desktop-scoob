@@ -225,10 +225,10 @@ def _version(root):
     for path in (os.path.join(os.path.dirname(root), "version.json"), os.path.join(root, "version.json")):
         try:
             with open(path, encoding="utf-8-sig") as f:
-                return "сборка " + str(json.load(f)["build"])
-        except (OSError, ValueError, KeyError):
+                return "0.1.0 сборка " + str(json.load(f)["build"])
+        except (OSError, ValueError, KeyError, TypeError):
             pass
-    return "из исходников"
+    return "0.1.0 из исходников"
 
 
 def screens():
