@@ -307,7 +307,7 @@ def check_release():
         assert f"DropRun('LiquidDesktopScoob{item}')" in installer
     assert "Programs\\LiquidDesktopScoob" in installer
     assert repo in bugreport.build_url()
-    assert "0.1.1" in bugreport.version()
+    assert "0.1.2" in bugreport.version()
     assert mods.check_entry(json.loads((ROOT / "mods/index.json").read_text("utf-8"))["mods"][0])
     for source in (repo, "Hirtou/liquid-desktop"):
         client = Mock(build="20261220.0100")

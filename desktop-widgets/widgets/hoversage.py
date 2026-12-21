@@ -1,6 +1,7 @@
-"""Hoversage: live AI provider quotas, token usage, and reset timers synced directly from Hoversage."""
+"""Hoversage: 1:1 native Hoversage desktop widget, live-synced with Hoversage data, config, and version."""
 from datetime import datetime, timedelta, timezone
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -8,24 +9,91 @@ import threading
 import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFontMetricsF, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
 
 import applog
-import skins
-from core import DesktopWidget, activity, config, grid
+from core import DesktopWidget, activity, config
 from lang import tr
-from widgets import kit
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HOVERSAGE_REPO_EXE = r"C:\Documents\Github Repos\My Projects\hoversage\target\release\hoversage.exe"
 STATUS_LIVE = {"connected", "rate_limited"}
-SEG_COLORS = (
-    QColor("#4ade80"),
-    QColor("#60a5fa"),
-    QColor("#c084fc"),
-    QColor("#fb923c"),
-    QColor("#38bdf8"),
+
+# Matches Hoversage src/types.rs ProviderId::all() default ordering.
+PROVIDER_ORDER = (
+    "claude", "codex", "antigravity", "copilot", "gemini_cli", "kiro", "cline",
+    "mistral_vibe", "opencode", "kilo", "cursor", "openrouter", "deepseek",
+    "roo_code", "moonshot", "siliconflow", "zai", "synthetic", "novita",
+    "venice", "nanogpt", "chutes", "minimax", "requesty", "hyperbolic",
 )
+PROVIDER_RANK = {pid: i for i, pid in enumerate(PROVIDER_ORDER)}
+
+# Exact palettes from Hoversage src/ui/theme.rs
+ACCENT_DARK = {
+    "sage":   (QColor(16, 232, 138),  QColor(16, 232, 138),  QColor(16, 232, 138, 36)),
+    "cyan":   (QColor(34, 211, 238),  QColor(56, 224, 248),  QColor(34, 211, 238, 36)),
+    "cobalt": (QColor(96, 165, 250),  QColor(130, 186, 255), QColor(96, 165, 250, 38)),
+    "amber":  (QColor(245, 158, 11),  QColor(251, 191, 36),  QColor(245, 158, 11, 36)),
+    "coral":  (QColor(251, 113, 133), QColor(253, 138, 154), QColor(251, 113, 133, 38)),
+    "mono":   (QColor(228, 228, 234), QColor(244, 244, 248), QColor(255, 255, 255, 30)),
+}
+ACCENT_LIGHT = {
+    "sage":   (QColor(5, 150, 105),  QColor(5, 112, 79),  QColor(5, 150, 105, 31)),
+    "cyan":   (QColor(8, 145, 178),  QColor(12, 104, 130), QColor(8, 145, 178, 31)),
+    "cobalt": (QColor(37, 99, 235),  QColor(29, 78, 216),  QColor(37, 99, 235, 28)),
+    "amber":  (QColor(217, 119, 6),  QColor(146, 64, 14),  QColor(217, 119, 6, 31)),
+    "coral":  (QColor(225, 29, 72),  QColor(176, 18, 54),  QColor(225, 29, 72, 28)),
+    "mono":   (QColor(28, 28, 34),   QColor(18, 18, 22),   QColor(18, 18, 22, 23)),
+}
+
+
+def hs_palette(hs_cfg):
+    cfg = hs_cfg if isinstance(hs_cfg, dict) else {}
+    theme = str(cfg.get("theme") or "dark").lower()
+    accent_name = str(cfg.get("accent") or "sage").lower()
+    is_light = theme == "light"
+    acc, acc_txt, acc_bg = (ACCENT_LIGHT if is_light else ACCENT_DARK).get(
+        accent_name, (ACCENT_LIGHT if is_light else ACCENT_DARK)["sage"]
+    )
+    if is_light:
+        return {
+            "dark": False,
+            "bg": QColor(248, 249, 251),
+            "card": QColor(255, 255, 255),
+            "border": QColor(226, 229, 236),
+            "divider": QColor(232, 235, 241),
+            "track": QColor(232, 235, 240),
+            "pill_bg": QColor(240, 242, 246),
+            "btn_bg": QColor(245, 246, 250),
+            "text": QColor(18, 20, 26),
+            "secondary": QColor(92, 98, 112),
+            "muted": QColor(124, 130, 144),
+            "accent": acc,
+            "accent_text": acc_txt,
+            "accent_bg": acc_bg,
+            "warn": QColor(217, 119, 6),
+            "danger": QColor(220, 38, 38),
+            "scrollbar": QColor(160, 166, 180, 120),
+        }
+    return {
+        "dark": True,
+        "bg": QColor(11, 11, 13),
+        "card": QColor(20, 20, 23),
+        "border": QColor(38, 38, 44),
+        "divider": QColor(30, 30, 36),
+        "track": QColor(34, 34, 40),
+        "pill_bg": QColor(31, 31, 37),
+        "btn_bg": QColor(24, 24, 29),
+        "text": QColor(250, 250, 251),
+        "secondary": QColor(168, 168, 178),
+        "muted": QColor(136, 136, 148),
+        "accent": acc,
+        "accent_text": acc_txt,
+        "accent_bg": acc_bg,
+        "warn": QColor(245, 158, 11),
+        "danger": QColor(248, 113, 113),
+        "scrollbar": QColor(82, 82, 94, 160),
+    }
 
 
 def hoversage_data_dir():
@@ -141,17 +209,17 @@ def format_reset(resets_at, now_utc):
 
 def format_synced_ago(ts_utc, now_utc):
     if ts_utc is None:
-        return tr("Нет данных")
+        return "no data"
     secs = max(0, int((now_utc - ts_utc).total_seconds()))
     if secs < 5:
-        return tr("Только что")
+        return "just now"
     if secs < 60:
-        return tr("{}с назад").format(secs)
+        return f"{secs}s ago"
     mins = secs // 60
     if mins < 60:
-        return tr("{}м назад").format(mins)
+        return f"{mins}m ago"
     hours = mins // 60
-    return tr("{}ч назад").format(hours)
+    return f"{hours}h ago"
 
 
 def provider_key(snap):
@@ -197,18 +265,6 @@ def pace_position(bar, now_utc, show_remaining):
     return max(0.02, min(0.98, pos))
 
 
-def bar_color(used_percent):
-    try:
-        u = float(used_percent)
-    except (ValueError, TypeError):
-        u = 0.0
-    if u >= 95.0:
-        return kit.RED
-    if u >= 75.0:
-        return kit.AMBER
-    return kit.GREEN
-
-
 def normalize_snapshots(raw):
     """Accept either Hoversage last_good.json dict or `hoversage --json` UsageReport."""
     items = []
@@ -233,8 +289,8 @@ def normalize_snapshots(raw):
 
 
 def build_view_model(raw_snaps, hs_cfg, daily_data, period="today", show_remaining=True,
-                     local_collapsed=None, show_collapsed=True):
-    """Build sorted provider list and token summary matching Hoversage's config."""
+                     local_collapsed=None, sort_override=None, compact=False):
+    """Build sorted provider list and token summary matching Hoversage's exact defaults and config."""
     snaps, updated_at = normalize_snapshots(raw_snaps)
     hs_cfg = hs_cfg if isinstance(hs_cfg, dict) else {}
     daily_data = daily_data if isinstance(daily_data, dict) else {}
@@ -246,7 +302,7 @@ def build_view_model(raw_snaps, hs_cfg, daily_data, period="today", show_remaini
     cfg_collapsed = set(hs_cfg.get("collapsed_providers") or [])
     collapsed = set(cfg_collapsed) if local_collapsed is None else set(local_collapsed)
     show_disc = bool(hs_cfg.get("show_disconnected", False))
-    sort_order = str(hs_cfg.get("sort_order") or "default").lower()
+    sort_order = str(sort_override or hs_cfg.get("sort_order") or "default").lower()
 
     visible = []
     live_count = 0
@@ -274,21 +330,21 @@ def build_view_model(raw_snaps, hs_cfg, daily_data, period="today", show_remaini
 
     def _sort_key(pair):
         key, s = pair
+        pid = str(s.get("id") or "")
         is_pin = 0 if key in pinned else 1
         is_col = 1 if key in collapsed else 0
-        has_bars = 0 if (s.get("bars") or []) else 1
+        rank = PROVIDER_RANK.get(pid, 999)
         name = display_name(s, nicknames).lower()
+        # Keep primary account (no account_id) before secondary accounts for the same provider.
+        sub_rank = 0 if not s.get("account_id") else 1
         if sort_order in ("name", "alpha", "alphabetical"):
             return (is_pin, is_col, name, key)
-        if sort_order in ("usage", "most_used", "hot"):
-            return (is_pin, is_col, -_peak_used(s), name, key)
-        if sort_order in ("remaining", "least_left"):
-            return (is_pin, is_col, -_peak_used(s), name, key)
-        return (is_pin, is_col, has_bars, name, key)
+        if sort_order in ("usage", "most_used", "hot", "remaining", "least_left"):
+            return (is_pin, is_col, -_peak_used(s), rank, sub_rank, name, key)
+        return (is_pin, is_col, rank, sub_rank, name, key)
 
     visible.sort(key=_sort_key)
 
-    # Token totals + top contributors + 7-day trend
     today_dt = datetime.now().date()
     last7_keys = [(today_dt - timedelta(days=i)).isoformat() for i in range(6, -1, -1)]
     days_map = daily_data.get("days") if isinstance(daily_data.get("days"), dict) else {}
@@ -304,9 +360,7 @@ def build_view_model(raw_snaps, hs_cfg, daily_data, period="today", show_remaini
         if not lt:
             continue
         t_val = int(lt.get(field, 0) or 0)
-        any_val = int(lt.get("today_tokens", 0) or 0) + int(lt.get("week_tokens", 0) or 0) + int(lt.get("month_tokens", 0) or 0)
-        if any_val > 0 or t_val > 0:
-            tools_with_tokens += 1
+        tools_with_tokens += 1
         if t_val > 0:
             total_tokens += t_val
             contrib.append((short_label(s, nicknames), t_val))
@@ -314,9 +368,7 @@ def build_view_model(raw_snaps, hs_cfg, daily_data, period="today", show_remaini
 
     providers_out = []
     for key, s in visible:
-        is_col = key in collapsed
-        if not show_collapsed and is_col:
-            continue
+        is_col = True if compact else (key in collapsed)
         acct_days = accts_map.get(key) if isinstance(accts_map.get(key), dict) else {}
         spark = [int(acct_days.get(d, 0) or 0) for d in last7_keys]
         providers_out.append({
@@ -344,7 +396,75 @@ def build_view_model(raw_snaps, hs_cfg, daily_data, period="today", show_remaini
         "providers": providers_out,
         "show_total_tokens": bool(hs_cfg.get("show_total_tokens", True)),
         "show_remaining": show_remaining,
+        "sort_order": sort_order,
     }
+
+
+def _font(size, family="Segoe UI", bold=False):
+    f = QFont(family)
+    f.setPixelSize(size)
+    if bold:
+        f.setBold(True)
+    return f
+
+
+def _draw_text(p, rect, text, color, size=12, family="Segoe UI", bold=False,
+               align=Qt.AlignLeft | Qt.AlignVCenter, elide=False):
+    f = _font(size, family, bold)
+    p.setFont(f)
+    p.setPen(color)
+    if elide:
+        text = QFontMetricsF(f).elidedText(text, Qt.ElideRight, rect.width())
+    p.drawText(rect, align, text)
+
+
+def _draw_provider_icon(p, pid, cx, cy, color):
+    """Crisp monochrome vector glyph matching Hoversage's provider icons."""
+    p.save()
+    p.setPen(QPen(color, 1.35, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    p.setBrush(Qt.NoBrush)
+    if pid == "claude":
+        # 8-ray starburst
+        for i in range(4):
+            a = i * math.pi / 4.0
+            r = 5.4 if i % 2 == 0 else 4.6
+            p.drawLine(QPointF(cx - math.cos(a) * r, cy - math.sin(a) * r),
+                       QPointF(cx + math.cos(a) * r, cy + math.sin(a) * r))
+    elif pid == "codex":
+        # Hexagon with inner chevron/triangle
+        pts = [QPointF(cx + 5.6 * math.cos(math.radians(60 * i - 90)),
+                       cy + 5.6 * math.sin(math.radians(60 * i - 90))) for i in range(6)]
+        path = QPainterPath(pts[0])
+        for pt in pts[1:]:
+            path.lineTo(pt)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawPolyline([QPointF(cx - 2.4, cy + 1.8), QPointF(cx, cy - 2.3), QPointF(cx + 2.4, cy + 1.8)])
+    elif pid == "antigravity":
+        # Orbiting A / delta
+        p.drawPolyline([QPointF(cx - 4.4, cy + 4.4), QPointF(cx, cy - 4.8), QPointF(cx + 4.4, cy + 4.4)])
+        p.drawArc(QRectF(cx - 5.5, cy - 1.5, 11.0, 5.2), 190 * 16, 160 * 16)
+    elif pid == "copilot":
+        # Rounded visor + two eyes
+        p.drawRoundedRect(QRectF(cx - 5.5, cy - 3.6, 11.0, 7.2), 3.0, 3.0)
+        p.setPen(Qt.NoPen)
+        p.setBrush(color)
+        p.drawEllipse(QPointF(cx - 2.0, cy), 1.1, 1.4)
+        p.drawEllipse(QPointF(cx + 2.0, cy), 1.1, 1.4)
+    elif pid == "kiro":
+        # Diamond spark
+        path = QPainterPath(QPointF(cx, cy - 5.4))
+        for pt in (QPointF(cx + 4.6, cy), QPointF(cx, cy + 5.4), QPointF(cx - 4.6, cy)):
+            path.lineTo(pt)
+        path.closeSubpath()
+        p.drawPath(path)
+    else:
+        # Clean rounded square with center dot for any other / future provider
+        p.drawRoundedRect(QRectF(cx - 4.6, cy - 4.6, 9.2, 9.2), 2.4, 2.4)
+        p.setPen(Qt.NoPen)
+        p.setBrush(color)
+        p.drawEllipse(QPointF(cx, cy), 1.4, 1.4)
+    p.restore()
 
 
 class HoversageWidget(DesktopWidget):
@@ -352,9 +472,9 @@ class HoversageWidget(DesktopWidget):
     title = "Hoversage"
     description = tr("Все AI-провайдеры, лимиты и токены из Hoversage")
     SHAPES = {
-        "tall": (tr("Высокий"), grid(2, 3)),
-        "compact": (tr("Компактный"), grid(2, 2)),
-        "large": (tr("Большой"), grid(3, 3)),
+        "default": (tr("Обычный"), (420, 680)),
+        "compact": (tr("Компактный"), (380, 500)),
+        "wide": (tr("Широкий"), (460, 740)),
     }
 
     _version_ready = Signal(str)
@@ -362,10 +482,12 @@ class HoversageWidget(DesktopWidget):
 
     def __init__(self, **kw):
         super().__init__(**kw)
-        self.cfg.setdefault("shape", "tall")
+        if self.cfg.get("shape") not in self.SHAPES:
+            self.cfg["shape"] = "default"
         self.cfg.setdefault("period", None)
         self.cfg.setdefault("percent_display", None)
-        self.cfg.setdefault("show_collapsed", True)
+        self.cfg.setdefault("sort_order", None)
+        self.cfg.setdefault("compact", False)
         self.apply_shape()
 
         self._raw_snaps = {}
@@ -380,9 +502,11 @@ class HoversageWidget(DesktopWidget):
         self._max_scroll = 0.0
         self._local_collapsed = None
         self._hit_refresh = None
+        self._hit_open = None
         self._hit_periods = {}
+        self._hit_sort = None
+        self._hit_compact = None
         self._hit_mode = None
-        self._hit_filter = None
         self._hit_cards = []
         self._view = build_view_model({}, {}, {})
 
@@ -418,7 +542,8 @@ class HoversageWidget(DesktopWidget):
             period=self._effective_period(),
             show_remaining=self._effective_remaining(),
             local_collapsed=self._local_collapsed,
-            show_collapsed=bool(self.cfg.get("show_collapsed", True)),
+            sort_override=self.cfg.get("sort_order"),
+            compact=bool(self.cfg.get("compact", False)),
         )
         self.update()
 
@@ -491,7 +616,7 @@ class HoversageWidget(DesktopWidget):
         changed = self._load_files(force=False)
         self._check_binary_version()
         if not changed and self._view.get("updated_at") is not None:
-            self.update()  # keep "Synced Ns ago" and reset countdowns fresh
+            self.update()
 
     def trigger_cli_refresh(self):
         if self._refreshing:
@@ -545,9 +670,9 @@ class HoversageWidget(DesktopWidget):
         a_mode = menu.addAction(tr("Показывать остаток (% Left)"), self.toggle_percent_mode)
         a_mode.setCheckable(True)
         a_mode.setChecked(self._effective_remaining())
-        a_col = menu.addAction(tr("Показывать свёрнутые"), self.toggle_show_collapsed)
-        a_col.setCheckable(True)
-        a_col.setChecked(bool(self.cfg.get("show_collapsed", True)))
+        a_cmp = menu.addAction(tr("Показывать свёрнутые"), self.toggle_show_collapsed)
+        a_cmp.setCheckable(True)
+        a_cmp.setChecked(not bool(self.cfg.get("compact", False)))
 
     def toggle_percent_mode(self):
         self.cfg["percent_display"] = "used" if self._effective_remaining() else "remaining"
@@ -555,7 +680,15 @@ class HoversageWidget(DesktopWidget):
         self._rebuild_view()
 
     def toggle_show_collapsed(self):
-        self.cfg["show_collapsed"] = not bool(self.cfg.get("show_collapsed", True))
+        self.cfg["compact"] = not bool(self.cfg.get("compact", False))
+        config.save()
+        self._rebuild_view()
+
+    def cycle_sort(self):
+        order = ("default", "usage", "name")
+        cur = str(self.cfg.get("sort_order") or "default").lower()
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "usage"
+        self.cfg["sort_order"] = nxt
         config.save()
         self._rebuild_view()
 
@@ -567,7 +700,7 @@ class HoversageWidget(DesktopWidget):
             return
         delta = event.angleDelta().y()
         if delta:
-            self._scroll = max(0.0, min(self._max_scroll, self._scroll - (delta / 120.0) * 44.0))
+            self._scroll = max(0.0, min(self._max_scroll, self._scroll - (delta / 120.0) * 52.0))
             self.update()
             event.accept()
 
@@ -575,20 +708,29 @@ class HoversageWidget(DesktopWidget):
         if self._hit_refresh is not None and self._hit_refresh.contains(pos):
             self.trigger_cli_refresh()
             return True
+        if self._hit_open is not None and self._hit_open.contains(pos):
+            self.open_hoversage()
+            return True
         for p_key, rect in self._hit_periods.items():
             if rect.contains(pos):
                 self.cfg["period"] = p_key
                 config.save()
                 self._rebuild_view()
                 return True
+        if self._hit_sort is not None and self._hit_sort.contains(pos):
+            self.cycle_sort()
+            return True
+        if self._hit_compact is not None and self._hit_compact.contains(pos):
+            self.toggle_show_collapsed()
+            return True
         if self._hit_mode is not None and self._hit_mode.contains(pos):
             self.toggle_percent_mode()
             return True
-        if self._hit_filter is not None and self._hit_filter.contains(pos):
-            self.toggle_show_collapsed()
-            return True
         for key, rect in self._hit_cards:
             if rect.contains(pos):
+                if self.cfg.get("compact"):
+                    self.cfg["compact"] = False
+                    config.save()
                 cur = set(self._hs_cfg.get("collapsed_providers") or []) if self._local_collapsed is None else set(self._local_collapsed)
                 if key in cur:
                     cur.remove(key)
@@ -609,7 +751,10 @@ class HoversageWidget(DesktopWidget):
             self._hs_version,
             self._effective_period(),
             self._effective_remaining(),
-            bool(self.cfg.get("show_collapsed", True)),
+            bool(self.cfg.get("compact", False)),
+            self._view.get("sort_order"),
+            str(self._hs_cfg.get("theme") or "dark"),
+            str(self._hs_cfg.get("accent") or "sage"),
             self._view.get("live_count"),
             self._view.get("total_tokens"),
             len(self._view.get("providers") or []),
@@ -619,121 +764,139 @@ class HoversageWidget(DesktopWidget):
 
     def _card_height(self, prov):
         if prov["collapsed"]:
-            return 34.0
+            return 40.0
         bars = prov["bars"]
-        h = 30.0
+        h = 36.0
         if bars:
-            h += len(bars) * 26.0 + 2.0
+            h += len(bars) * 35.0 + 2.0
         elif prov["note"] or prov["badge"]:
-            h += 18.0
+            h += 22.0
         lt = prov.get("local_tokens")
         if lt and (lt.get("today_tokens") or lt.get("week_tokens") or lt.get("month_tokens")):
-            h += 18.0
-        return h + 6.0
+            h += 22.0
+        return h + 8.0
 
-    def _draw_sparkline(self, p, rect, values, accent, dim):
+    def _draw_sparkline(self, p, rect, values, accent, muted):
         if not values:
             return
         peak = max(values)
         n = len(values)
-        gap = 2.5
-        bw = max(2.0, (rect.width() - gap * (n - 1)) / n)
+        gap = 3.0
+        bw = max(2.2, (rect.width() - gap * (n - 1)) / n)
         for i, val in enumerate(values):
             frac = (val / peak) if peak > 0 else 0.0
             bh = max(2.0, rect.height() * frac)
             x = rect.left() + i * (bw + gap)
             y = rect.bottom() - bh
             p.setPen(Qt.NoPen)
-            c = QColor(accent) if i == n - 1 and val > 0 else QColor(dim)
+            c = QColor(accent) if i == n - 1 and val > 0 else QColor(muted)
             if i != n - 1:
-                c.setAlpha(120 if val > 0 else 55)
+                c.setAlpha(155 if val > 0 else 75)
             p.setBrush(c)
             p.drawRoundedRect(QRectF(x, y, bw, bh), 1.2, 1.2)
 
-    def _draw_pill(self, p, rect, label, active, fg, dim, dark, accent):
-        p.setPen(QPen(accent if active else QColor(255, 255, 255, 36 if dark else 90), 1.0))
-        if active:
-            bg = QColor(accent)
-            bg.setAlpha(45 if dark else 55)
-            p.setBrush(bg)
-        else:
-            p.setBrush(QColor(255, 255, 255, 14 if dark else 75))
+    def _draw_footer_btn(self, p, rect, label, active, pal):
+        p.setPen(QPen(pal["accent"] if active else pal["border"], 1.0))
+        p.setBrush(pal["accent_bg"] if active else pal["btn_bg"])
         p.drawRoundedRect(rect, 7, 7)
-        kit.text(p, rect, label, fg if active else dim, 10, "Segoe UI Semibold", Qt.AlignCenter)
+        _draw_text(p, rect, label, pal["accent_text"] if active else pal["secondary"],
+                   11, "Segoe UI Semibold", False, Qt.AlignCenter)
 
     def _content(self, p):
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         r = QRectF(self.card())
-        fg, dim, track = kit.ink(self)
-        dark = bool(self.dark)
+        pal = hs_palette(self._hs_cfg)
         now_utc = datetime.now(timezone.utc)
         view = self._view
-        accent = kit.ACCENT
 
-        x = r.left() + 14
-        w = r.width() - 28
-        y = r.top() + 12
+        # Exact Hoversage opaque rounded canvas inside Liquid Desktop's card shadow
+        outer = QPainterPath()
+        outer.addRoundedRect(r, 14, 14)
+        p.save()
+        p.setClipPath(outer)
+        p.fillPath(outer, pal["bg"])
 
-        # --- Header: logo dot + title + synced version + live chip + refresh ---
-        logo_c = QPointF(x + 9, y + 11)
-        p.setPen(QPen(kit.RED, 2.0))
+        x = r.left() + 14.0
+        w = r.width() - 28.0
+        hdr_h = 48.0
+        ftr_h = 44.0
+
+        # --- Header ---
+        hy = r.top()
+        cy_hdr = hy + hdr_h / 2.0
+
+        # Signature Hoversage target logo badge
+        logo_c = QPointF(x + 12.0, cy_hdr)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(239, 68, 68, 42))
+        p.drawEllipse(logo_c, 12.0, 12.0)
+        p.setPen(QPen(QColor("#EF4444"), 2.1))
         p.setBrush(Qt.NoBrush)
-        p.drawEllipse(logo_c, 7.0, 7.0)
+        p.drawEllipse(logo_c, 7.2, 7.2)
         p.setPen(Qt.NoPen)
-        p.setBrush(kit.RED)
-        p.drawEllipse(logo_c, 2.6, 2.6)
+        p.setBrush(QColor("#EF4444"))
+        p.drawEllipse(logo_c, 2.7, 2.7)
 
-        kit.text(p, QRectF(x + 22, y, 92, 22), "Hoversage", fg, 15, "Segoe UI Semibold")
+        _draw_text(p, QRectF(x + 30.0, hy, 100, hdr_h), "Hoversage", pal["text"], 16, "Segoe UI Semibold")
 
-        # Refresh button on far right
-        ref_rect = QRectF(r.right() - 14 - 22, y, 22, 22)
-        self._hit_refresh = ref_rect
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(255, 255, 255, 24 if dark else 110))
-        p.drawRoundedRect(ref_rect, 11, 11)
-        kit.draw_glyph(p, "reset", ref_rect.center(), accent if self._refreshing else dim)
-
-        # Live chip left of refresh button
+        # Emerald "14 live" pill (no dot inside, matching original Hoversage)
         live = int(view.get("live_count") or 0)
-        chip_color = kit.GREEN if live > 0 else kit.GRAY
-        chip_lbl = tr("{} live").format(live) if live > 0 else tr("offline")
-        f_chip = kit.font(10, "Segoe UI Semibold")
-        cw = QFontMetricsF(f_chip).horizontalAdvance(chip_lbl) + 20
-        chip_rect = QRectF(ref_rect.left() - 6 - cw, y + 1, cw, 20)
-        bg_c = QColor(chip_color)
-        bg_c.setAlpha(48 if dark else 65)
+        live_lbl = f"{live} live" if live > 0 else "offline"
+        f_live = _font(11, "Segoe UI Semibold")
+        lw = QFontMetricsF(f_live).horizontalAdvance(live_lbl) + 18.0
+        live_rect = QRectF(x + 118.0, cy_hdr - 10.5, lw, 21.0)
         p.setPen(Qt.NoPen)
-        p.setBrush(bg_c)
-        p.drawRoundedRect(chip_rect, 10, 10)
-        p.setBrush(chip_color)
-        p.drawEllipse(QRectF(chip_rect.left() + 7, chip_rect.center().y() - 3, 6, 6))
-        kit.text(p, chip_rect.adjusted(16, 0, -4, 0), chip_lbl,
-                 QColor(chip_color).lighter(130) if dark else QColor(chip_color).darker(180),
-                 10, "Segoe UI Semibold")
+        p.setBrush(pal["accent_bg"] if live > 0 else pal["pill_bg"])
+        p.drawRoundedRect(live_rect, 10.5, 10.5)
+        _draw_text(p, live_rect, live_lbl, pal["accent_text"] if live > 0 else pal["muted"],
+                   11, "Segoe UI Semibold", False, Qt.AlignCenter)
 
-        # Version tag (live-synced from hoversage.exe --version)
+        # Right-side clean outline icons: Open Hoversage + Refresh
+        open_rect = QRectF(r.right() - 14.0 - 24.0, cy_hdr - 12.0, 24.0, 24.0)
+        ref_rect = QRectF(open_rect.left() - 8.0 - 24.0, cy_hdr - 12.0, 24.0, 24.0)
+        self._hit_open = open_rect
+        self._hit_refresh = ref_rect
+
+        # Refresh arrow icon (outline, matching Hoversage)
+        rc = ref_rect.center()
+        p.setPen(QPen(pal["accent"] if self._refreshing else pal["secondary"], 1.6, Qt.SolidLine, Qt.RoundCap))
+        p.setBrush(Qt.NoBrush)
+        p.drawArc(QRectF(rc.x() - 6.0, rc.y() - 6.0, 12.0, 12.0), 45 * 16, 285 * 16)
+        p.drawPolyline([QPointF(rc.x() + 1.5, rc.y() - 8.2), QPointF(rc.x() + 5.2, rc.y() - 5.2), QPointF(rc.x() + 1.8, rc.y() - 2.6)])
+
+        # Open external app icon (square + diagonal arrow)
+        oc = open_rect.center()
+        p.setPen(QPen(pal["secondary"], 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(QRectF(oc.x() - 5.5, oc.y() - 4.5, 9.5, 9.5), 2.0, 2.0)
+        p.drawLine(QPointF(oc.x() - 0.5, oc.y() + 0.5), QPointF(oc.x() + 5.5, oc.y() - 5.5))
+        p.drawPolyline([QPointF(oc.x() + 1.8, oc.y() - 5.5), QPointF(oc.x() + 5.5, oc.y() - 5.5), QPointF(oc.x() + 5.5, oc.y() - 1.8)])
+
+        # Subtle synced version next to live pill if space allows
         if self._hs_version:
-            ver_x = x + 102
-            avail = chip_rect.left() - 6 - ver_x
-            if avail >= 36:
-                kit.text(p, QRectF(ver_x, y + 2, avail, 18), self._hs_version, dim, 10, "Segoe UI Semibold", elide=True)
+            vx = live_rect.right() + 8.0
+            vw = ref_rect.left() - 8.0 - vx
+            if vw >= 38.0:
+                _draw_text(p, QRectF(vx, hy, vw, hdr_h), self._hs_version, pal["muted"], 10, "Segoe UI", elide=True)
 
-        y += 28.0
-        footer_h = 26.0
-        scroll_top = y
-        scroll_bottom = r.bottom() - footer_h - 6.0
-        viewport = QRectF(x, scroll_top, w, max(20.0, scroll_bottom - scroll_top))
+        # Header divider
+        p.setPen(QPen(pal["divider"], 1.0))
+        p.drawLine(QPointF(r.left(), hy + hdr_h), QPointF(r.right(), hy + hdr_h))
 
-        # --- Measure total scrollable content ---
-        show_summary = view.get("show_total_tokens", True) and r.height() >= 280
-        summary_h = 74.0 if show_summary else 0.0
+        # --- Scrollable Viewport ---
+        scroll_top = hy + hdr_h + 10.0
+        scroll_bottom = r.bottom() - ftr_h - 6.0
+        viewport = QRectF(x, scroll_top, w - 6.0, max(20.0, scroll_bottom - scroll_top))
+
+        show_summary = view.get("show_total_tokens", True) and r.height() >= 300
+        summary_h = 104.0 if show_summary else 0.0
         providers = view.get("providers") or []
-        card_gap = 7.0
+        card_gap = 10.0
         total_h = (summary_h + (card_gap if show_summary else 0.0)) + sum(
             self._card_height(pr) + card_gap for pr in providers
         )
         if not providers:
-            total_h += 56.0
+            total_h += 64.0
         self._max_scroll = max(0.0, total_h - viewport.height())
         self._scroll = max(0.0, min(self._max_scroll, self._scroll))
 
@@ -742,133 +905,159 @@ class HoversageWidget(DesktopWidget):
 
         p.save()
         clip = QPainterPath()
-        clip.addRoundedRect(viewport.adjusted(-2, 0, 2, 0), 8, 8)
+        clip.addRect(viewport.adjusted(-2, -2, 2, 2))
         p.setClipPath(clip)
 
         cy = scroll_top - self._scroll
-        sub_bg = QColor(255, 255, 255, 15 if dark else 88)
-        sub_rim = QColor(255, 255, 255, 24 if dark else 110)
+        cw_card = viewport.width()
 
         # --- Total Tokens Summary Card ---
         if show_summary:
-            srect = QRectF(x, cy, w, summary_h)
+            srect = QRectF(x, cy, cw_card, summary_h)
             if srect.bottom() >= viewport.top() and srect.top() <= viewport.bottom():
-                p.setPen(QPen(sub_rim, 1.0))
-                p.setBrush(sub_bg)
-                p.drawRoundedRect(srect, 11, 11)
+                p.setPen(QPen(pal["border"], 1.0))
+                p.setBrush(pal["card"])
+                p.drawRoundedRect(srect, 10, 10)
 
-                sx, sw = srect.left() + 10, srect.width() - 20
-                kit.text(p, QRectF(sx, srect.top() + 6, 110, 12), "TOTAL TOKENS", dim, 9, "Segoe UI Semibold")
+                sx, sw = srect.left() + 14.0, srect.width() - 28.0
+                _draw_text(p, QRectF(sx, srect.top() + 10.0, 120, 14), "TOTAL TOKENS", pal["muted"], 10, "Segoe UI Semibold")
 
-                # Period pills (Today / 7d / 30d)
+                # Unified segmented pill container (Today | 7d | 30d)
                 cur_p = self._effective_period()
-                px = srect.right() - 10
-                for p_key, p_lbl, pw in (("30d", "30d", 32), ("7d", "7d", 26), ("today", "Today", 40)):
-                    prect = QRectF(px - pw, srect.top() + 6, pw, 18)
-                    self._draw_pill(p, prect, p_lbl, cur_p == p_key, fg, dim, dark, kit.GREEN)
+                seg_w = 128.0
+                seg_box = QRectF(srect.right() - 14.0 - seg_w, srect.top() + 10.0, seg_w, 26.0)
+                p.setPen(QPen(pal["border"], 1.0))
+                p.setBrush(pal["pill_bg"])
+                p.drawRoundedRect(seg_box, 8, 8)
+                px = seg_box.left() + 2.0
+                for p_key, p_lbl, pw in (("today", "Today", 50.0), ("7d", "7d", 36.0), ("30d", "30d", 38.0)):
+                    prect = QRectF(px, seg_box.top() + 2.0, pw, seg_box.height() - 4.0)
+                    active = cur_p == p_key
+                    if active:
+                        p.setPen(QPen(pal["accent"], 1.2))
+                        p.setBrush(pal["accent_bg"])
+                        p.drawRoundedRect(prect, 6, 6)
+                    _draw_text(p, prect, p_lbl, pal["accent_text"] if active else pal["muted"],
+                               11, "Segoe UI Semibold", False, Qt.AlignCenter)
                     if viewport.intersects(prect):
                         self._hit_periods[p_key] = prect
-                    px -= pw + 4
+                    px += pw
 
                 tot_str = f"{format_tokens(view['total_tokens'])} tok"
-                kit.text(p, QRectF(sx, srect.top() + 18, 120, 22), tot_str, fg, 16, "Bahnschrift SemiBold")
+                _draw_text(p, QRectF(sx, srect.top() + 24.0, 130, 24), tot_str, pal["text"], 17, "Segoe UI", bold=True)
                 tools_n = view.get("tools_count") or 0
                 if tools_n:
-                    tw = QFontMetricsF(kit.font(16, "Bahnschrift SemiBold")).horizontalAdvance(tot_str)
-                    kit.text(p, QRectF(sx + tw + 6, srect.top() + 21, 74, 16), f"· {tools_n} tools", dim, 10)
+                    tw = QFontMetricsF(_font(17, "Segoe UI", bold=True)).horizontalAdvance(tot_str)
+                    _draw_text(p, QRectF(sx + tw + 7.0, srect.top() + 28.0, 86, 18), f"· {tools_n} tools", pal["muted"], 11)
 
-                # Segmented contributor share bar
-                seg_rect = QRectF(sx, srect.top() + 42, sw, 4.5)
+                # Monochromatic sage/mint segmented bar matching Hoversage
+                seg_rect = QRectF(sx, srect.top() + 52.0, sw, 5.0)
                 p.setPen(Qt.NoPen)
-                p.setBrush(track)
-                p.drawRoundedRect(seg_rect, 2.2, 2.2)
+                p.setBrush(pal["track"])
+                p.drawRoundedRect(seg_rect, 2.5, 2.5)
                 contribs = view.get("contributors") or []
                 tot_v = view["total_tokens"]
                 if tot_v > 0 and contribs:
+                    shades = (
+                        pal["accent"],
+                        QColor(pal["accent"].red(), pal["accent"].green(), pal["accent"].blue(), 175),
+                        QColor(pal["secondary"].red(), pal["secondary"].green(), pal["secondary"].blue(), 180),
+                        pal["muted"],
+                    )
                     cur_x = seg_rect.left()
-                    for idx, (_, cval) in enumerate(contribs[:5]):
-                        seg_w = max(3.0, seg_rect.width() * (cval / tot_v))
-                        if cur_x + seg_w > seg_rect.right():
-                            seg_w = max(0.0, seg_rect.right() - cur_x)
-                        if seg_w > 0:
-                            p.setBrush(SEG_COLORS[idx % len(SEG_COLORS)])
-                            p.drawRoundedRect(QRectF(cur_x, seg_rect.top(), seg_w - 1.5, seg_rect.height()), 2.0, 2.0)
-                        cur_x += seg_w
+                    for idx, (_, cval) in enumerate(contribs[:4]):
+                        seg_len = max(4.0, seg_rect.width() * (cval / tot_v))
+                        if cur_x + seg_len > seg_rect.right():
+                            seg_len = max(0.0, seg_rect.right() - cur_x)
+                        if seg_len > 2.0:
+                            p.setBrush(shades[idx % len(shades)])
+                            p.drawRoundedRect(QRectF(cur_x, seg_rect.top(), seg_len - 2.0, seg_rect.height()), 2.5, 2.5)
+                        cur_x += seg_len
 
-                # Top contributor breakdown + 7d sparkline
                 if contribs and tot_v > 0:
                     parts = [f"{nm} {round(cv * 100 / tot_v)}%" for nm, cv in contribs[:3] if round(cv * 100 / tot_v) > 0]
                     btext = " · ".join(parts)
                 else:
-                    btext = tr("Нет активности за период")
-                kit.text(p, QRectF(sx, srect.top() + 51, sw - 54, 16), btext, dim, 10, elide=True)
-                self._draw_sparkline(p, QRectF(srect.right() - 10 - 46, srect.top() + 51, 46, 15),
-                                     view.get("trend_7d") or [], kit.GREEN, dim)
+                    btext = "No activity in this period"
+                _draw_text(p, QRectF(sx, srect.top() + 62.0, sw, 16), btext, pal["secondary"], 11, elide=True)
+
+                # Bottom row: 7d sparkline on left + "7d trend" label right beside it
+                self._draw_sparkline(p, QRectF(sx, srect.top() + 81.0, 56.0, 15.0),
+                                     view.get("trend_7d") or [], pal["accent"], pal["muted"])
+                _draw_text(p, QRectF(sx + 64.0, srect.top() + 80.0, 80, 16), "7d trend", pal["muted"], 11)
             cy += summary_h + card_gap
 
         # --- Provider Cards ---
         show_rem = view.get("show_remaining", True)
         if not providers:
-            msg = tr("Запусти Hoversage или нажми ↻ для синхронизации.")
-            kit.text(p, QRectF(x + 4, cy + 8, w - 8, 40), msg, dim, 12,
-                     align=Qt.AlignLeft | Qt.AlignTop)
+            _draw_text(p, QRectF(x + 6, cy + 12, cw_card - 12, 40),
+                       "Run Hoversage or click refresh to sync providers.", pal["muted"], 12)
         else:
             for prov in providers:
                 ch = self._card_height(prov)
-                crect = QRectF(x, cy, w, ch)
+                crect = QRectF(x, cy, cw_card, ch)
                 if crect.bottom() >= viewport.top() and crect.top() <= viewport.bottom():
-                    p.setPen(QPen(sub_rim, 1.0))
-                    p.setBrush(sub_bg)
-                    p.drawRoundedRect(crect, 11, 11)
+                    p.setPen(QPen(pal["border"], 1.0))
+                    p.setBrush(pal["card"])
+                    p.drawRoundedRect(crect, 10, 10)
 
-                    px0, pw = crect.left() + 10, crect.width() - 20
-                    py = crect.top() + 7
+                    px0, pw = crect.left() + 14.0, crect.width() - 28.0
+                    py = crect.top() + 10.0
 
-                    # Header hitbox (click to collapse/expand)
-                    hdr_rect = QRectF(crect.left(), crect.top(), crect.width(), 28)
+                    hdr_rect = QRectF(crect.left(), crect.top(), crect.width(), 34.0)
                     if viewport.intersects(hdr_rect):
                         self._hit_cards.append((prov["key"], hdr_rect))
 
-                    # Chevron + status dot
+                    # Chevron
                     chev = "›" if prov["collapsed"] else "⌄"
-                    kit.text(p, QRectF(px0 - 2, py, 10, 18), chev, dim, 11, align=Qt.AlignCenter)
+                    _draw_text(p, QRectF(px0 - 4.0, py, 12, 20), chev, pal["muted"], 12, align=Qt.AlignCenter)
+
+                    # Glow halo status dot
                     st = prov["status"]
-                    dot_c = kit.GREEN if st == "connected" else kit.RED if st == "rate_limited" else kit.AMBER if st == "stale" else kit.GRAY
+                    dot_c = pal["accent"] if st == "connected" else pal["danger"] if st == "rate_limited" else pal["warn"] if st == "stale" else pal["muted"]
+                    dot_center = QPointF(px0 + 16.0, py + 10.0)
+                    halo = QColor(dot_c)
+                    halo.setAlpha(48)
                     p.setPen(Qt.NoPen)
+                    p.setBrush(halo)
+                    p.drawEllipse(dot_center, 6.8, 6.8)
                     p.setBrush(dot_c)
-                    p.drawEllipse(QRectF(px0 + 11, py + 6, 6, 6))
+                    p.drawEllipse(dot_center, 3.2, 3.2)
 
-                    # Provider name
-                    name_x = px0 + 22
-                    right_limit = crect.right() - 10
+                    # Provider vector icon
+                    _draw_provider_icon(p, prov["id"], px0 + 34.0, py + 10.0, pal["secondary"])
+
+                    # Provider name + plan badge + optional right badge
+                    name_x = px0 + 48.0
+                    right_limit = crect.right() - 14.0
                     if prov["badge"]:
-                        bf = kit.font(9, "Segoe UI Semibold")
-                        bw = QFontMetricsF(bf).horizontalAdvance(prov["badge"]) + 10
-                        brect = QRectF(right_limit - bw, py + 2, bw, 15)
+                        bf = _font(10, "Segoe UI Semibold")
+                        bw = QFontMetricsF(bf).horizontalAdvance(prov["badge"]) + 12.0
+                        brect = QRectF(right_limit - bw, py + 2.0, bw, 17.0)
                         p.setPen(Qt.NoPen)
-                        p.setBrush(QColor(255, 255, 255, 22 if dark else 100))
+                        p.setBrush(pal["pill_bg"])
                         p.drawRoundedRect(brect, 5, 5)
-                        kit.text(p, brect, prov["badge"], fg, 9, "Segoe UI Semibold", Qt.AlignCenter)
-                        right_limit = brect.left() - 5
+                        _draw_text(p, brect, prov["badge"], pal["secondary"], 10, "Segoe UI Semibold", False, Qt.AlignCenter)
+                        right_limit = brect.left() - 6.0
 
-                    name_w = max(40.0, right_limit - name_x)
+                    name_w = max(50.0, right_limit - name_x)
                     plan_str = prov["plan"]
                     if plan_str:
-                        nf = kit.font(12, "Segoe UI Semibold")
-                        nw = min(name_w - 36, QFontMetricsF(nf).horizontalAdvance(prov["name"]) + 4)
-                        kit.text(p, QRectF(name_x, py, max(30.0, nw), 18), prov["name"], fg, 12, "Segoe UI Semibold", elide=True)
-                        pf = kit.font(9, "Segoe UI Semibold")
-                        plw = min(54.0, QFontMetricsF(pf).horizontalAdvance(plan_str) + 10)
-                        plrect = QRectF(name_x + max(30.0, nw) + 5, py + 2, plw, 15)
+                        nf = _font(14, "Segoe UI Semibold")
+                        nw = min(name_w - 42.0, QFontMetricsF(nf).horizontalAdvance(prov["name"]) + 4.0)
+                        _draw_text(p, QRectF(name_x, py, max(36.0, nw), 20), prov["name"], pal["text"], 14, "Segoe UI Semibold", elide=True)
+                        pf = _font(10, "Segoe UI Semibold")
+                        plw = min(58.0, QFontMetricsF(pf).horizontalAdvance(plan_str) + 14.0)
+                        plrect = QRectF(name_x + max(36.0, nw) + 8.0, py + 1.5, plw, 18.0)
                         p.setPen(Qt.NoPen)
-                        p.setBrush(QColor(255, 255, 255, 20 if dark else 95))
+                        p.setBrush(pal["pill_bg"])
                         p.drawRoundedRect(plrect, 5, 5)
-                        kit.text(p, plrect, plan_str, dim, 9, "Segoe UI Semibold", Qt.AlignCenter, elide=True)
+                        _draw_text(p, plrect, plan_str, pal["secondary"], 10, "Segoe UI Semibold", False, Qt.AlignCenter, elide=True)
                     else:
-                        kit.text(p, QRectF(name_x, py, name_w, 18), prov["name"], fg, 12, "Segoe UI Semibold", elide=True)
+                        _draw_text(p, QRectF(name_x, py, name_w, 20), prov["name"], pal["text"], 14, "Segoe UI Semibold", elide=True)
 
                     if not prov["collapsed"]:
-                        by = py + 22.0
+                        by = py + 28.0
                         bars = prov["bars"]
                         if bars:
                             for b in bars:
@@ -883,59 +1072,91 @@ class HoversageWidget(DesktopWidget):
                                 if rst:
                                     extras.append(rst)
                                 right_txt = " · ".join([pct_txt] + extras)
-                                bc = bar_color(used)
-                                val_c = kit.RED if used >= 95.0 else fg
 
-                                kit.text(p, QRectF(px0, by, pw * 0.45, 14), str(b.get("label") or ""), dim, 10, elide=True)
-                                kit.text(p, QRectF(px0 + pw * 0.38, by, pw * 0.62, 14), right_txt, val_c, 10,
-                                         "Segoe UI Semibold", Qt.AlignRight | Qt.AlignVCenter, elide=True)
+                                bc = pal["danger"] if used >= 95.0 else pal["warn"] if used >= 75.0 else pal["accent"]
+                                val_c = pal["danger"] if used >= 95.0 else pal["text"]
 
-                                bar_rect = QRectF(px0, by + 16, pw, 5.0)
-                                kit.bar(p, bar_rect, shown / 100.0, bc, track)
+                                _draw_text(p, QRectF(px0, by, pw * 0.44, 16), str(b.get("label") or ""), pal["secondary"], 12, elide=True)
+                                _draw_text(p, QRectF(px0 + pw * 0.34, by, pw * 0.66, 16), right_txt, val_c,
+                                           12, "Consolas", bold=True, align=Qt.AlignRight | Qt.AlignVCenter, elide=True)
+
+                                # 7px bar with subtle 25%/50%/75% segment notches + pace tick
+                                bar_rect = QRectF(px0, by + 20.0, pw, 7.0)
+                                p.setPen(Qt.NoPen)
+                                p.setBrush(pal["track"])
+                                p.drawRoundedRect(bar_rect, 3.5, 3.5)
+                                frac = shown / 100.0
+                                if frac > 0:
+                                    fw = max(7.0, bar_rect.width() * min(1.0, frac))
+                                    p.setBrush(bc)
+                                    p.drawRoundedRect(QRectF(bar_rect.left(), bar_rect.top(), fw, bar_rect.height()), 3.5, 3.5)
+                                    # Subtle segment divider ticks at 25/50/75%
+                                    p.setPen(QPen(QColor(0, 0, 0, 55 if pal["dark"] else 35), 1.0))
+                                    for q in (0.25, 0.5, 0.75):
+                                        qx = bar_rect.left() + bar_rect.width() * q
+                                        if qx < bar_rect.left() + fw - 2.0:
+                                            p.drawLine(QPointF(qx, bar_rect.top()), QPointF(qx, bar_rect.bottom()))
+
                                 pace = pace_position(b, now_utc, show_rem)
                                 if pace is not None:
                                     tx = bar_rect.left() + bar_rect.width() * pace
-                                    p.setPen(QPen(QColor(255, 255, 255, 175 if dark else 190), 1.4))
-                                    p.drawLine(QPointF(tx, bar_rect.top() - 1.5), QPointF(tx, bar_rect.bottom() + 1.5))
-                                by += 26.0
+                                    p.setPen(QPen(pal["secondary"], 1.5))
+                                    p.drawLine(QPointF(tx, bar_rect.top() - 3.0), QPointF(tx, bar_rect.bottom() + 3.0))
+                                by += 35.0
                         elif prov["note"]:
-                            kit.text(p, QRectF(px0, by, pw, 15), prov["note"], dim, 10, elide=True)
-                            by += 18.0
+                            _draw_text(p, QRectF(px0, by, pw, 18), prov["note"], pal["muted"], 11, elide=True)
+                            by += 22.0
 
                         lt = prov.get("local_tokens")
                         if lt and (lt.get("today_tokens") or lt.get("week_tokens") or lt.get("month_tokens")):
                             tok_line = (
-                                f"Today {format_tokens(lt.get('today_tokens'))} · "
+                                f"Today {format_tokens(lt.get('today_tokens'))} tok · "
                                 f"7d {format_tokens(lt.get('week_tokens'))} · "
                                 f"30d {format_tokens(lt.get('month_tokens'))}"
                             )
-                            kit.text(p, QRectF(px0, by + 1, pw - 44, 14), tok_line, dim, 9, elide=True)
-                            self._draw_sparkline(p, QRectF(crect.right() - 10 - 38, by + 2, 38, 12),
-                                                 prov.get("spark") or [], kit.GREEN, dim)
+                            _draw_text(p, QRectF(px0, by + 2.0, pw - 52.0, 16), tok_line, pal["muted"], 11, elide=True)
+                            self._draw_sparkline(p, QRectF(crect.right() - 14.0 - 44.0, by + 3.0, 44.0, 13.0),
+                                                 prov.get("spark") or [], pal["accent"], pal["muted"])
                 cy += ch + card_gap
 
         p.restore()
 
-        # --- Subtle scrollbar indicator ---
+        # --- Scrollbar ---
         if self._max_scroll > 0:
-            sb_h = max(24.0, viewport.height() * (viewport.height() / max(1.0, total_h)))
+            sb_h = max(28.0, viewport.height() * (viewport.height() / max(1.0, total_h)))
             sb_y = viewport.top() + (viewport.height() - sb_h) * (self._scroll / self._max_scroll)
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(255, 255, 255, 55 if dark else 95))
-            p.drawRoundedRect(QRectF(r.right() - 7, sb_y, 3.0, sb_h), 1.5, 1.5)
+            p.setBrush(pal["scrollbar"])
+            p.drawRoundedRect(QRectF(r.right() - 8.0, sb_y, 3.5, sb_h), 1.75, 1.75)
 
-        # --- Bottom Footer ---
-        fy = r.bottom() - footer_h
-        sync_lbl = tr("Обновляю…") if self._refreshing else tr("Синхр. {}").format(
-            format_synced_ago(view.get("updated_at"), now_utc)
+        # --- Footer Divider + Footer ---
+        fy = r.bottom() - ftr_h
+        p.setPen(QPen(pal["divider"], 1.0))
+        p.drawLine(QPointF(r.left(), fy), QPointF(r.right(), fy))
+
+        sync_left = "Syncing…" if self._refreshing else (
+            f"Synced {format_synced_ago(view.get('updated_at'), now_utc)} · {format_tokens(view['total_tokens'])} tok"
         )
-        kit.text(p, QRectF(x, fy, w - 110, 20), sync_lbl, dim, 10, elide=True)
+        _draw_text(p, QRectF(x, fy, w - 186.0, ftr_h), sync_left, pal["muted"], 11, elide=True)
 
-        mode_rect = QRectF(r.right() - 14 - 48, fy + 1, 48, 18)
+        # Footer buttons: Sort | Full | % Left
+        btn_y = fy + (ftr_h - 24.0) / 2.0
+        mode_rect = QRectF(r.right() - 14.0 - 58.0, btn_y, 58.0, 24.0)
+        cmp_rect = QRectF(mode_rect.left() - 6.0 - 50.0, btn_y, 50.0, 24.0)
+        sort_rect = QRectF(cmp_rect.left() - 6.0 - 48.0, btn_y, 48.0, 24.0)
         self._hit_mode = mode_rect
-        self._draw_pill(p, mode_rect, "% Left" if show_rem else "% Used", False, fg, dim, dark, accent)
+        self._hit_compact = cmp_rect
+        self._hit_sort = sort_rect
 
-        flt_rect = QRectF(mode_rect.left() - 5 - 46, fy + 1, 46, 18)
-        self._hit_filter = flt_rect
-        show_col = bool(self.cfg.get("show_collapsed", True))
-        self._draw_pill(p, flt_rect, "All" if show_col else "Open", not show_col, fg, dim, dark, accent)
+        sort_lbl = {"default": "Sort", "usage": "Hot", "name": "A-Z"}.get(view.get("sort_order") or "default", "Sort")
+        self._draw_footer_btn(p, sort_rect, sort_lbl, (view.get("sort_order") or "default") != "default", pal)
+        is_cmp = bool(self.cfg.get("compact", False))
+        self._draw_footer_btn(p, cmp_rect, "Slim" if is_cmp else "Full", is_cmp, pal)
+        self._draw_footer_btn(p, mode_rect, "% Left" if show_rem else "% Used", False, pal)
+
+        p.restore()
+
+        # Crisp outer border matching Hoversage window frame
+        p.setPen(QPen(pal["border"], 1.0))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 14, 14)
