@@ -215,6 +215,30 @@ def check_widgets(catalog):
             patch.object(glass, "_grab_window", return_value=main.np.zeros((80, 80, 4))), \
             patch.object(glass, "desk_part", return_value=main.np.zeros((80, 80, 4))):
         assert glass.capture_many_wpe((0, 0, 200, 200), [(0, 0, 80, 80, 80, 80)]) == [None]
+    # Hoversage widget: dynamic provider sync + live glass render + screen-share visibility.
+    from widgets import hoversage as hs_mod
+    sample = {
+        "future_ai": {
+            "id": "future_ai", "name": "Future AI", "status": "connected", "plan": "Pro",
+            "bars": [{"label": "5h Session", "used_percent": 35.0, "window_seconds": 18000,
+                      "resets_at": "2099-01-01T00:00:00Z"}],
+            "local_tokens": {"today_tokens": 1250000, "week_tokens": 5000000, "month_tokens": 9000000},
+            "fetched_at": "2026-12-22T00:00:00Z",
+        }
+    }
+    vm = hs_mod.build_view_model(sample, {"percent_display": "remaining"}, {}, period="today", show_remaining=True)
+    assert vm["live_count"] == 1 and vm["providers"][0]["id"] == "future_ai"
+    assert vm["total_tokens"] == 1250000 and vm["tools_count"] == 1
+    vm_report = hs_mod.build_view_model({"providers": list(sample.values()), "updated_at": "2026-12-22T00:00:00Z"}, {}, {})
+    assert vm_report["live_count"] == 1 and vm_report["providers"][0]["name"] == "Future AI"
+    catalog.toggle(widgets.HoversageWidget)
+    hs_w = catalog.instances["hoversage"]
+    assert hs_w.isVisible() and affinity(hs_w) == 0
+    assert not hs_w.grab().isNull()
+    hs_w.toggle_percent_mode()
+    hs_w.toggle_show_collapsed()
+    catalog.toggle(widgets.HoversageWidget)
+    assert "hoversage" not in catalog.instances
 
 
 def check_island(w):
@@ -283,7 +307,7 @@ def check_release():
         assert f"DropRun('LiquidDesktopScoob{item}')" in installer
     assert "Programs\\LiquidDesktopScoob" in installer
     assert repo in bugreport.build_url()
-    assert "0.1.0" in bugreport.version()
+    assert "0.1.1" in bugreport.version()
     assert mods.check_entry(json.loads((ROOT / "mods/index.json").read_text("utf-8"))["mods"][0])
     for source in (repo, "Hirtou/liquid-desktop"):
         client = Mock(build="20261220.0100")

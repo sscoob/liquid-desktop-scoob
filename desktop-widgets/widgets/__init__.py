@@ -3,6 +3,7 @@ from widgets.analog import AnalogClockWidget
 from widgets.breathe import BreatheWidget
 from widgets.calc import CalcWidget
 from widgets.claude import ClaudeWidget
+from widgets.hoversage import HoversageWidget
 from widgets.clipboard import ClipboardWidget
 from widgets.dice import DiceWidget
 from widgets.habits import HabitsWidget
@@ -40,7 +41,7 @@ from widgets.worldclock import WorldClockWidget
 # каталог: новый виджет — добавить сюда (и значок в icons.TILES)
 ALL = [PlayerWidget, LyricsWidget, VisualizerWidget, MeteoClockWidget, AnalogClockWidget, ClockWidget, WorldClockWidget,
        WeatherWidget, AirWidget, SunWidget, CalendarWidget, ProgressWidget, CountdownWidget, TimerWidget, StopwatchWidget, WaterWidget, HabitsWidget,
-       TodoWidget, NotesWidget, ClipboardWidget, CalcWidget, ClaudeWidget, SystemWidget, ProcessesWidget, NetworkWidget, GpuWidget, PingWidget, VolumeWidget,
+       TodoWidget, NotesWidget, ClipboardWidget, CalcWidget, ClaudeWidget, HoversageWidget, SystemWidget, ProcessesWidget, NetworkWidget, GpuWidget, PingWidget, VolumeWidget,
        CurrencyWidget, PhotoWidget, GifWidget, FolderWidget, FocusWidget, BreatheWidget, DiceWidget, MoonWidget, QuickWidget, ToolsWidget]
 
 # виджеты, которых можно поставить несколько (свои фото, свои гифки): копия — тот же класс со своим ключом

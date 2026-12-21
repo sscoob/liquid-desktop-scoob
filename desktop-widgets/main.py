@@ -1099,7 +1099,7 @@ GROUPS = (
                "stopwatch", "sun", "moon")),
     ("Музыка", ("player", "lyrics", "visualizer", "volume")),
     ("Погода", ("weather", "air")),
-    ("Система", ("system", "processes", "network", "gpu", "ping", "claude", "clipboard", "calc",
+    ("Система", ("system", "processes", "network", "gpu", "ping", "claude", "hoversage", "clipboard", "calc",
                  "currency", "quick", "tools")),
     ("Дела и здоровье", ("water", "habits", "todo", "notes", "focus", "breathe", "dice")),
     ("Фото и папки", ("photo", "gif", "folder")),

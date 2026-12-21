@@ -193,6 +193,7 @@ TILES = {
     "processes": ("#60A5FA", "#2F5BEA"), "clipboard": ("#A78BFA", "#6D4AE8"), "habits": ("#4ADE80", "#159A6B"),
     "air": ("#7DD3FC", "#2AA3C9"), "volume": ("#7C5CFF", "#4338CA"), "dice": ("#F87171", "#C92A3E"),
     "breathe": ("#2DD4BF", "#0E8F83"),
+    "hoversage": ("#1E293B", "#0F172A"),
 }
 
 
@@ -534,6 +535,13 @@ def _tile_glyph(p, name):
         p.setPen(Qt.NoPen)
         p.setBrush(white)
         p.drawEllipse(QPointF(50, 50), 11, 11)
+    elif name == "hoversage":  # целевое кольцо Hoversage
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor("#EF4444"), 7))
+        p.drawEllipse(QPointF(50, 50), 26, 26)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#EF4444"))
+        p.drawEllipse(QPointF(50, 50), 10, 10)
 
 
 @lru_cache(maxsize=32)
