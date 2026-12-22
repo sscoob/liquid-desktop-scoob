@@ -74,7 +74,7 @@ def fit_rect(W, H, aspect, cx=0.5, cy=0.5, part=1.0):
 def draw_gif(p, rect, pix, crop, radius):
     """Кадр в прямоугольник: берём кусок кадра из рамки обрезки (crop — x, y, ширина, высота в долях кадра),
     вписываем с заполнением (рамка тех же пропорций, что карточка, так что обычно ничего не теряется),
-    скругляем углы, сверху тонкая светлая кромка."""
+    скругляем углы внутри рамки виджета."""
     w, h = pix.width(), pix.height()
     fx, fy, fw, fh = crop
     src = QRectF(w * fx, h * fy, max(1.0, w * fw), max(1.0, h * fh))
@@ -88,12 +88,9 @@ def draw_gif(p, rect, pix, crop, radius):
     path = QPainterPath()
     path.addRoundedRect(rect, radius, radius)
     p.save()
-    p.setClipPath(path)
+    p.setClipPath(path, Qt.IntersectClip)
     p.drawPixmap(rect, pix, src)
     p.restore()
-    p.setPen(QPen(QColor(255, 255, 255, 110), 1.2))
-    p.setBrush(Qt.NoBrush)
-    p.drawRoundedRect(rect.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
 
 
 class GifWidget(DesktopWidget):
@@ -523,6 +520,7 @@ class GifWidget(DesktopWidget):
             p.restore()
         else:
             draw_gif(p, r, pix, self.crop(), RADIUS)
+        self._rim(p, r)
         files = self.files()
         n = len(files)
         if 1 < n <= 12:  # точки — сколько гифок и какая сейчас

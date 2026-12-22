@@ -8,11 +8,11 @@ import subprocess
 import threading
 import time
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QPointF, QRectF, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
 
 import applog
-from core import DesktopWidget, activity, config
+from core import DesktopWidget, activity, config, grid
 from lang import tr
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -47,52 +47,49 @@ ACCENT_LIGHT = {
 }
 
 
-def hs_palette(hs_cfg):
+def hs_palette(hs_cfg, dark):
     cfg = hs_cfg if isinstance(hs_cfg, dict) else {}
-    theme = str(cfg.get("theme") or "dark").lower()
     accent_name = str(cfg.get("accent") or "sage").lower()
-    is_light = theme == "light"
+    is_light = not dark
     acc, acc_txt, acc_bg = (ACCENT_LIGHT if is_light else ACCENT_DARK).get(
         accent_name, (ACCENT_LIGHT if is_light else ACCENT_DARK)["sage"]
     )
     if is_light:
         return {
             "dark": False,
-            "bg": QColor(248, 249, 251),
-            "card": QColor(255, 255, 255),
-            "border": QColor(226, 229, 236),
-            "divider": QColor(232, 235, 241),
-            "track": QColor(232, 235, 240),
-            "pill_bg": QColor(240, 242, 246),
-            "btn_bg": QColor(245, 246, 250),
+            "card": QColor(255, 255, 255, 105),
+            "border": QColor(26, 36, 55, 36),
+            "divider": QColor(26, 36, 55, 30),
+            "track": QColor(26, 36, 55, 32),
+            "pill_bg": QColor(26, 36, 55, 18),
+            "btn_bg": QColor(255, 255, 255, 84),
             "text": QColor(18, 20, 26),
-            "secondary": QColor(92, 98, 112),
-            "muted": QColor(124, 130, 144),
+            "secondary": QColor(36, 42, 55),
+            "muted": QColor(54, 60, 73),
             "accent": acc,
             "accent_text": acc_txt,
             "accent_bg": acc_bg,
             "warn": QColor(217, 119, 6),
             "danger": QColor(220, 38, 38),
-            "scrollbar": QColor(160, 166, 180, 120),
+            "scrollbar": QColor(36, 45, 65, 85),
         }
     return {
         "dark": True,
-        "bg": QColor(11, 11, 13),
-        "card": QColor(20, 20, 23),
-        "border": QColor(38, 38, 44),
-        "divider": QColor(30, 30, 36),
-        "track": QColor(34, 34, 40),
-        "pill_bg": QColor(31, 31, 37),
-        "btn_bg": QColor(24, 24, 29),
+        "card": QColor(8, 12, 22, 79),
+        "border": QColor(255, 255, 255, 34),
+        "divider": QColor(255, 255, 255, 29),
+        "track": QColor(255, 255, 255, 32),
+        "pill_bg": QColor(255, 255, 255, 20),
+        "btn_bg": QColor(255, 255, 255, 17),
         "text": QColor(250, 250, 251),
-        "secondary": QColor(168, 168, 178),
-        "muted": QColor(136, 136, 148),
+        "secondary": QColor(216, 220, 230),
+        "muted": QColor(177, 184, 199),
         "accent": acc,
         "accent_text": acc_txt,
         "accent_bg": acc_bg,
         "warn": QColor(245, 158, 11),
         "danger": QColor(248, 113, 113),
-        "scrollbar": QColor(82, 82, 94, 160),
+        "scrollbar": QColor(230, 233, 255, 85),
     }
 
 
@@ -153,14 +150,21 @@ def parse_iso(value):
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except OverflowError:
+        return None
+
+
+def _token_count(count):
+    try:
+        return max(0, int(count or 0))
+    except (ValueError, TypeError, OverflowError):
+        return 0
 
 
 def format_tokens(count):
-    try:
-        n = int(count or 0)
-    except (ValueError, TypeError):
-        n = 0
+    n = _token_count(count)
     if n >= 1_000_000_000:
         return f"{n / 1_000_000_000:.1f}B"
     if n >= 1_000_000:
@@ -253,9 +257,9 @@ def pace_position(bar, now_utc, show_remaining):
         return None
     try:
         win = float(win)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return None
-    if win <= 0:
+    if not math.isfinite(win) or win <= 0:
         return None
     rem = (dt - now_utc).total_seconds()
     if rem <= 0 or rem > win:
@@ -288,6 +292,24 @@ def normalize_snapshots(raw):
     return items, updated
 
 
+def _keys(values):
+    return {v for v in values if isinstance(v, str)} if isinstance(values, list) else set()
+
+
+def _quota_bars(values):
+    if not isinstance(values, list):
+        return
+    for bar in values:
+        if not isinstance(bar, dict):
+            continue
+        try:
+            used = float(bar.get("used_percent") or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(used):
+            yield {**bar, "used_percent": used}
+
+
 def build_view_model(raw_snaps, hs_cfg, daily_data, period="today", show_remaining=True,
                      local_collapsed=None, sort_override=None, compact=False):
     """Build sorted provider list and token summary matching Hoversage's exact defaults and config."""
@@ -295,11 +317,11 @@ def build_view_model(raw_snaps, hs_cfg, daily_data, period="today", show_remaini
     hs_cfg = hs_cfg if isinstance(hs_cfg, dict) else {}
     daily_data = daily_data if isinstance(daily_data, dict) else {}
 
-    hidden_pids = set(hs_cfg.get("hidden_providers") or [])
-    hidden_accts = set(hs_cfg.get("hidden_accounts") or [])
-    pinned = set(hs_cfg.get("pinned_accounts") or [])
+    hidden_pids = _keys(hs_cfg.get("hidden_providers"))
+    hidden_accts = _keys(hs_cfg.get("hidden_accounts"))
+    pinned = _keys(hs_cfg.get("pinned_accounts"))
     nicknames = hs_cfg.get("account_nicknames") if isinstance(hs_cfg.get("account_nicknames"), dict) else {}
-    cfg_collapsed = set(hs_cfg.get("collapsed_providers") or [])
+    cfg_collapsed = _keys(hs_cfg.get("collapsed_providers"))
     collapsed = set(cfg_collapsed) if local_collapsed is None else set(local_collapsed)
     show_disc = bool(hs_cfg.get("show_disconnected", False))
     sort_order = str(sort_override or hs_cfg.get("sort_order") or "default").lower()
@@ -316,17 +338,10 @@ def build_view_model(raw_snaps, hs_cfg, daily_data, period="today", show_remaini
             live_count += 1
         elif not show_disc:
             continue
-        visible.append((key, s))
+        visible.append((key, {**s, "bars": list(_quota_bars(s.get("bars")))}))
 
     def _peak_used(s):
-        bars = s.get("bars") or []
-        vals = []
-        for b in bars:
-            try:
-                vals.append(float(b.get("used_percent", 0.0)))
-            except (ValueError, TypeError):
-                pass
-        return max(vals) if vals else -1.0
+        return max((bar["used_percent"] for bar in s["bars"]), default=-1.0)
 
     def _sort_key(pair):
         key, s = pair
@@ -349,7 +364,7 @@ def build_view_model(raw_snaps, hs_cfg, daily_data, period="today", show_remaini
     last7_keys = [(today_dt - timedelta(days=i)).isoformat() for i in range(6, -1, -1)]
     days_map = daily_data.get("days") if isinstance(daily_data.get("days"), dict) else {}
     accts_map = daily_data.get("accounts") if isinstance(daily_data.get("accounts"), dict) else {}
-    trend_7d = [int(days_map.get(d, 0) or 0) for d in last7_keys]
+    trend_7d = [_token_count(days_map.get(d)) for d in last7_keys]
 
     contrib = []
     total_tokens = 0
@@ -359,7 +374,7 @@ def build_view_model(raw_snaps, hs_cfg, daily_data, period="today", show_remaini
         lt = s.get("local_tokens") if isinstance(s.get("local_tokens"), dict) else None
         if not lt:
             continue
-        t_val = int(lt.get(field, 0) or 0)
+        t_val = _token_count(lt.get(field))
         tools_with_tokens += 1
         if t_val > 0:
             total_tokens += t_val
@@ -370,16 +385,16 @@ def build_view_model(raw_snaps, hs_cfg, daily_data, period="today", show_remaini
     for key, s in visible:
         is_col = True if compact else (key in collapsed)
         acct_days = accts_map.get(key) if isinstance(accts_map.get(key), dict) else {}
-        spark = [int(acct_days.get(d, 0) or 0) for d in last7_keys]
+        spark = [_token_count(acct_days.get(d)) for d in last7_keys]
         providers_out.append({
             "key": key,
             "id": str(s.get("id") or ""),
             "name": display_name(s, nicknames),
             "status": str(s.get("status") or "not_detected").lower(),
-            "plan": s.get("plan") or "",
-            "badge": s.get("badge") or "",
-            "note": s.get("note") or "",
-            "bars": [b for b in (s.get("bars") or []) if isinstance(b, dict)],
+            "plan": str(s.get("plan") or ""),
+            "badge": str(s.get("badge") or ""),
+            "note": str(s.get("note") or ""),
+            "bars": s["bars"],
             "local_tokens": s.get("local_tokens") if isinstance(s.get("local_tokens"), dict) else None,
             "spark": spark,
             "collapsed": is_col,
@@ -472,17 +487,17 @@ class HoversageWidget(DesktopWidget):
     title = "Hoversage"
     description = tr("Все AI-провайдеры, лимиты и токены из Hoversage")
     SHAPES = {
-        "default": (tr("Обычный"), (420, 680)),
-        "compact": (tr("Компактный"), (380, 500)),
-        "wide": (tr("Широкий"), (460, 740)),
+        "default": (tr("Обычный"), grid(2, 4)),
+        "compact": (tr("Компактный"), grid(2, 3)),
+        "wide": (tr("Широкий"), grid(3, 4)),
     }
 
-    _version_ready = Signal(str)
+    _version_ready = Signal(object)
     _refresh_ready = Signal(object)
 
     def __init__(self, **kw):
         super().__init__(**kw)
-        if self.cfg.get("shape") not in self.SHAPES:
+        if self.cfg.get("shape") != self.shape():
             self.cfg["shape"] = "default"
         self.cfg.setdefault("period", None)
         self.cfg.setdefault("percent_display", None)
@@ -500,6 +515,10 @@ class HoversageWidget(DesktopWidget):
         self._refreshing = False
         self._scroll = 0.0
         self._max_scroll = 0.0
+        self._wheel = QVariantAnimation(self)
+        self._wheel.setDuration(140)
+        self._wheel.setEasingCurve(QEasingCurve.OutCubic)
+        self._wheel.valueChanged.connect(self._scroll_to)
         self._local_collapsed = None
         self._hit_refresh = None
         self._hit_open = None
@@ -514,12 +533,19 @@ class HoversageWidget(DesktopWidget):
         self._refresh_ready.connect(self._on_refresh_done)
 
         self._load_files(force=True)
-        self._check_binary_version()
-        if not self._raw_snaps and not getattr(self, "is_preview", False):
-            self.trigger_cli_refresh()
+        # Catalog previews are marked immediately after construction.
+        QTimer.singleShot(0, self, self._start_sync)
 
         self.poll_timer = QTimer(self, interval=2000, timeout=self._poll)
         self.poll_timer.start()
+
+    def _start_sync(self):
+        if getattr(self, "preview", False):
+            self.poll_timer.stop()
+            return
+        self._check_binary_version()
+        if not self._raw_snaps:
+            self.trigger_cli_refresh()
 
     def _effective_period(self):
         p = self.cfg.get("period")
@@ -535,6 +561,7 @@ class HoversageWidget(DesktopWidget):
         return str(self._hs_cfg.get("percent_display") or "remaining").lower() != "used"
 
     def _rebuild_view(self):
+        self._layer_key = None
         self._view = build_view_model(
             self._raw_snaps,
             self._hs_cfg,
@@ -560,13 +587,15 @@ class HoversageWidget(DesktopWidget):
             path = os.path.join(data_dir, fname)
             sig = _file_sig(path)
             if force or sig != self._file_sigs.get(fname):
-                self._file_sigs[fname] = sig
                 data = _read_json(path)
-                if data is not None:
-                    setattr(self, attr, data)
-                    if fname == "config.json" and self._local_collapsed is not None:
-                        self._local_collapsed = None
-                    changed = True
+                valid = isinstance(data, dict) or (fname == "last_good.json" and isinstance(data, list))
+                if not valid:
+                    continue  # Retry incomplete writes without dropping the last good view.
+                if fname == "config.json" and data != self._hs_cfg:
+                    self._local_collapsed = None
+                self._file_sigs[fname] = sig
+                setattr(self, attr, data)
+                changed = True
         if changed or force:
             self._rebuild_view()
         return changed
@@ -580,8 +609,6 @@ class HoversageWidget(DesktopWidget):
         self._exe_sig = sig
         if not exe:
             self._hs_version = ""
-            return
-        if getattr(self, "is_preview", False):
             return
 
         def work(path=exe):
@@ -599,13 +626,16 @@ class HoversageWidget(DesktopWidget):
             except (OSError, subprocess.SubprocessError):
                 ver = ""
             try:
-                self._version_ready.emit(ver)
+                self._version_ready.emit((path, sig, ver))
             except RuntimeError:
                 pass
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _on_version(self, ver):
+    def _on_version(self, result):
+        path, sig, ver = result
+        if (path, sig) != (self._exe_path, self._exe_sig):
+            return
         if ver != self._hs_version:
             self._hs_version = ver
             self.update()
@@ -649,9 +679,12 @@ class HoversageWidget(DesktopWidget):
 
     def _on_refresh_done(self, payload):
         self._refreshing = False
-        if isinstance(payload, dict) and payload.get("providers"):
-            self._raw_snaps = payload
-        self._load_files(force=True)
+        self._load_files()
+        if isinstance(payload, dict) and isinstance(payload.get("providers"), list):
+            _, incoming = normalize_snapshots(payload)
+            current = self._view.get("updated_at")
+            if not current or (incoming and incoming >= current):
+                self._raw_snaps = payload
         self._rebuild_view()
 
     def open_hoversage(self):
@@ -672,7 +705,7 @@ class HoversageWidget(DesktopWidget):
         a_mode.setChecked(self._effective_remaining())
         a_cmp = menu.addAction(tr("Показывать свёрнутые"), self.toggle_show_collapsed)
         a_cmp.setCheckable(True)
-        a_cmp.setChecked(not bool(self.cfg.get("compact", False)))
+        a_cmp.setChecked(bool(self.cfg.get("compact", False)))
 
     def toggle_percent_mode(self):
         self.cfg["percent_display"] = "used" if self._effective_remaining() else "remaining"
@@ -686,7 +719,7 @@ class HoversageWidget(DesktopWidget):
 
     def cycle_sort(self):
         order = ("default", "usage", "name")
-        cur = str(self.cfg.get("sort_order") or "default").lower()
+        cur = self._view["sort_order"]
         nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "usage"
         self.cfg["sort_order"] = nxt
         config.save()
@@ -695,14 +728,25 @@ class HoversageWidget(DesktopWidget):
     def double_click(self):
         self.open_hoversage()
 
+    def _scroll_to(self, offset):
+        self._scroll = max(0.0, min(self._max_scroll, offset))
+        self.update()
+
     def wheelEvent(self, event):
-        if self._max_scroll <= 0:
+        pixels, angle = event.pixelDelta().y(), event.angleDelta().y()
+        if self._max_scroll <= 0 or not (pixels or angle):
+            event.ignore()
             return
-        delta = event.angleDelta().y()
-        if delta:
-            self._scroll = max(0.0, min(self._max_scroll, self._scroll - (delta / 120.0) * 52.0))
-            self.update()
-            event.accept()
+        start = self._wheel.endValue() if self._wheel.state() == QVariantAnimation.Running else self._scroll
+        self._wheel.stop()
+        if pixels:
+            self._scroll_to(self._scroll - pixels / self.scale())
+        else:
+            end = max(0.0, min(self._max_scroll, start - angle * 52.0 / 120.0))
+            self._wheel.setStartValue(self._scroll)
+            self._wheel.setEndValue(end)
+            self._wheel.start()
+        event.accept()
 
     def click(self, pos):
         if self._hit_refresh is not None and self._hit_refresh.contains(pos):
@@ -728,12 +772,14 @@ class HoversageWidget(DesktopWidget):
             return True
         for key, rect in self._hit_cards:
             if rect.contains(pos):
-                if self.cfg.get("compact"):
+                compact = self.cfg.get("compact")
+                if compact:
                     self.cfg["compact"] = False
                     config.save()
-                cur = set(self._hs_cfg.get("collapsed_providers") or []) if self._local_collapsed is None else set(self._local_collapsed)
-                if key in cur:
-                    cur.remove(key)
+                cur = (_keys(self._hs_cfg.get("collapsed_providers")) if self._local_collapsed is None
+                       else set(self._local_collapsed))
+                if compact or key in cur:
+                    cur.discard(key)
                 else:
                     cur.add(key)
                 self._local_collapsed = cur
@@ -743,23 +789,9 @@ class HoversageWidget(DesktopWidget):
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        now_bucket = int(time.time() // 5)
-        key = (
-            now_bucket,
-            round(self._scroll),
-            self._refreshing,
-            self._hs_version,
-            self._effective_period(),
-            self._effective_remaining(),
-            bool(self.cfg.get("compact", False)),
-            self._view.get("sort_order"),
-            str(self._hs_cfg.get("theme") or "dark"),
-            str(self._hs_cfg.get("accent") or "sage"),
-            self._view.get("live_count"),
-            self._view.get("total_tokens"),
-            len(self._view.get("providers") or []),
-            tuple((p["key"], p["collapsed"], len(p["bars"])) for p in (self._view.get("providers") or [])),
-        )
+        # Draw text on physical pixel boundaries even during smooth scroll.
+        density = self.scale() * self.devicePixelRatioF()
+        key = (int(time.time() // 5), round(self._scroll * density), self._refreshing, self._hs_version)
         self.paint_layer(key, self._content)
 
     def _card_height(self, prov):
@@ -769,7 +801,7 @@ class HoversageWidget(DesktopWidget):
         h = 36.0
         if bars:
             h += len(bars) * 35.0 + 2.0
-        elif prov["note"] or prov["badge"]:
+        elif prov["note"]:
             h += 22.0
         lt = prov.get("local_tokens")
         if lt and (lt.get("today_tokens") or lt.get("week_tokens") or lt.get("month_tokens")):
@@ -805,19 +837,13 @@ class HoversageWidget(DesktopWidget):
     def _content(self, p):
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         r = QRectF(self.card())
-        pal = hs_palette(self._hs_cfg)
+        pal = hs_palette(self._hs_cfg, self.dark)
         now_utc = datetime.now(timezone.utc)
         view = self._view
 
-        # Exact Hoversage opaque rounded canvas inside Liquid Desktop's card shadow
-        outer = QPainterPath()
-        outer.addRoundedRect(r, 14, 14)
-        p.save()
-        p.setClipPath(outer)
-        p.fillPath(outer, pal["bg"])
-
-        x = r.left() + 14.0
-        w = r.width() - 28.0
+        # The shared glass, bevel and rim stay visible around the content.
+        x = r.left() + 18.0
+        w = r.width() - 36.0
         hdr_h = 48.0
         ftr_h = 44.0
 
@@ -852,7 +878,7 @@ class HoversageWidget(DesktopWidget):
                    11, "Segoe UI Semibold", False, Qt.AlignCenter)
 
         # Right-side clean outline icons: Open Hoversage + Refresh
-        open_rect = QRectF(r.right() - 14.0 - 24.0, cy_hdr - 12.0, 24.0, 24.0)
+        open_rect = QRectF(x + w - 24.0, cy_hdr - 12.0, 24.0, 24.0)
         ref_rect = QRectF(open_rect.left() - 8.0 - 24.0, cy_hdr - 12.0, 24.0, 24.0)
         self._hit_open = open_rect
         self._hit_refresh = ref_rect
@@ -877,16 +903,16 @@ class HoversageWidget(DesktopWidget):
             vx = live_rect.right() + 8.0
             vw = ref_rect.left() - 8.0 - vx
             if vw >= 38.0:
-                _draw_text(p, QRectF(vx, hy, vw, hdr_h), self._hs_version, pal["muted"], 10, "Segoe UI", elide=True)
+                _draw_text(p, QRectF(vx, hy, vw, hdr_h), self._hs_version, pal["secondary"], 10, "Segoe UI", elide=True)
 
         # Header divider
         p.setPen(QPen(pal["divider"], 1.0))
-        p.drawLine(QPointF(r.left(), hy + hdr_h), QPointF(r.right(), hy + hdr_h))
+        p.drawLine(QPointF(x, hy + hdr_h), QPointF(x + w, hy + hdr_h))
 
         # --- Scrollable Viewport ---
         scroll_top = hy + hdr_h + 10.0
         scroll_bottom = r.bottom() - ftr_h - 6.0
-        viewport = QRectF(x, scroll_top, w - 6.0, max(20.0, scroll_bottom - scroll_top))
+        viewport = QRectF(x, scroll_top, w, max(20.0, scroll_bottom - scroll_top))
 
         show_summary = view.get("show_total_tokens", True) and r.height() >= 300
         summary_h = 104.0 if show_summary else 0.0
@@ -897,6 +923,8 @@ class HoversageWidget(DesktopWidget):
         )
         if not providers:
             total_h += 64.0
+        else:
+            total_h -= card_gap
         self._max_scroll = max(0.0, total_h - viewport.height())
         self._scroll = max(0.0, min(self._max_scroll, self._scroll))
 
@@ -905,10 +933,11 @@ class HoversageWidget(DesktopWidget):
 
         p.save()
         clip = QPainterPath()
-        clip.addRect(viewport.adjusted(-2, -2, 2, 2))
+        clip.addRect(viewport.adjusted(-1, -0.5, 1, 0.5))
         p.setClipPath(clip)
 
-        cy = scroll_top - self._scroll
+        density = self.scale() * self.devicePixelRatioF()
+        cy = round((scroll_top - self._scroll) * density) / density
         cw_card = viewport.width()
 
         # --- Total Tokens Summary Card ---
@@ -924,13 +953,13 @@ class HoversageWidget(DesktopWidget):
 
                 # Unified segmented pill container (Today | 7d | 30d)
                 cur_p = self._effective_period()
-                seg_w = 128.0
+                seg_w = 118.0
                 seg_box = QRectF(srect.right() - 14.0 - seg_w, srect.top() + 10.0, seg_w, 26.0)
                 p.setPen(QPen(pal["border"], 1.0))
                 p.setBrush(pal["pill_bg"])
                 p.drawRoundedRect(seg_box, 8, 8)
                 px = seg_box.left() + 2.0
-                for p_key, p_lbl, pw in (("today", "Today", 50.0), ("7d", "7d", 36.0), ("30d", "30d", 38.0)):
+                for p_key, p_lbl, pw in (("today", "Today", 46.0), ("7d", "7d", 32.0), ("30d", "30d", 36.0)):
                     prect = QRectF(px, seg_box.top() + 2.0, pw, seg_box.height() - 4.0)
                     active = cur_p == p_key
                     if active:
@@ -940,7 +969,7 @@ class HoversageWidget(DesktopWidget):
                     _draw_text(p, prect, p_lbl, pal["accent_text"] if active else pal["muted"],
                                11, "Segoe UI Semibold", False, Qt.AlignCenter)
                     if viewport.intersects(prect):
-                        self._hit_periods[p_key] = prect
+                        self._hit_periods[p_key] = viewport.intersected(prect)
                     px += pw
 
                 tot_str = f"{format_tokens(view['total_tokens'])} tok"
@@ -948,7 +977,8 @@ class HoversageWidget(DesktopWidget):
                 tools_n = view.get("tools_count") or 0
                 if tools_n:
                     tw = QFontMetricsF(_font(17, "Segoe UI", bold=True)).horizontalAdvance(tot_str)
-                    _draw_text(p, QRectF(sx + tw + 7.0, srect.top() + 28.0, 86, 18), f"· {tools_n} tools", pal["muted"], 11)
+                    _draw_text(p, QRectF(sx + tw + 6, srect.top() + 28, sw - seg_w - tw - 10, 18),
+                               f"· {tools_n} tools", pal["muted"], 11, elide=True)
 
                 # Monochromatic sage/mint segmented bar matching Hoversage
                 seg_rect = QRectF(sx, srect.top() + 52.0, sw, 5.0)
@@ -965,13 +995,18 @@ class HoversageWidget(DesktopWidget):
                         pal["muted"],
                     )
                     cur_x = seg_rect.left()
-                    for idx, (_, cval) in enumerate(contribs[:4]):
+                    # Three named contributors plus the combined remainder.
+                    amounts = [count for _, count in contribs[:3]]
+                    if len(contribs) > 3:
+                        amounts.append(tot_v - sum(amounts))
+                    for idx, cval in enumerate(amounts):
                         seg_len = max(4.0, seg_rect.width() * (cval / tot_v))
                         if cur_x + seg_len > seg_rect.right():
                             seg_len = max(0.0, seg_rect.right() - cur_x)
-                        if seg_len > 2.0:
-                            p.setBrush(shades[idx % len(shades)])
-                            p.drawRoundedRect(QRectF(cur_x, seg_rect.top(), seg_len - 2.0, seg_rect.height()), 2.5, 2.5)
+                        visible = seg_len if idx == len(amounts) - 1 else seg_len - 2.0
+                        if visible > 0:
+                            p.setBrush(shades[idx])
+                            p.drawRoundedRect(QRectF(cur_x, seg_rect.top(), visible, seg_rect.height()), 2.5, 2.5)
                         cur_x += seg_len
 
                 if contribs and tot_v > 0:
@@ -1006,7 +1041,7 @@ class HoversageWidget(DesktopWidget):
 
                     hdr_rect = QRectF(crect.left(), crect.top(), crect.width(), 34.0)
                     if viewport.intersects(hdr_rect):
-                        self._hit_cards.append((prov["key"], hdr_rect))
+                        self._hit_cards.append((prov["key"], viewport.intersected(hdr_rect)))
 
                     # Chevron
                     chev = "›" if prov["collapsed"] else "⌄"
@@ -1032,23 +1067,24 @@ class HoversageWidget(DesktopWidget):
                     right_limit = crect.right() - 14.0
                     if prov["badge"]:
                         bf = _font(10, "Segoe UI Semibold")
-                        bw = QFontMetricsF(bf).horizontalAdvance(prov["badge"]) + 12.0
+                        bw = min(pw * 0.36, QFontMetricsF(bf).horizontalAdvance(prov["badge"]) + 12.0)
                         brect = QRectF(right_limit - bw, py + 2.0, bw, 17.0)
                         p.setPen(Qt.NoPen)
                         p.setBrush(pal["pill_bg"])
                         p.drawRoundedRect(brect, 5, 5)
-                        _draw_text(p, brect, prov["badge"], pal["secondary"], 10, "Segoe UI Semibold", False, Qt.AlignCenter)
+                        _draw_text(p, brect.adjusted(4, 0, -4, 0), prov["badge"], pal["secondary"], 10,
+                                   "Segoe UI Semibold", False, Qt.AlignCenter, elide=True)
                         right_limit = brect.left() - 6.0
 
                     name_w = max(50.0, right_limit - name_x)
                     plan_str = prov["plan"]
                     if plan_str:
                         nf = _font(14, "Segoe UI Semibold")
-                        nw = min(name_w - 42.0, QFontMetricsF(nf).horizontalAdvance(prov["name"]) + 4.0)
-                        _draw_text(p, QRectF(name_x, py, max(36.0, nw), 20), prov["name"], pal["text"], 14, "Segoe UI Semibold", elide=True)
                         pf = _font(10, "Segoe UI Semibold")
                         plw = min(58.0, QFontMetricsF(pf).horizontalAdvance(plan_str) + 14.0)
-                        plrect = QRectF(name_x + max(36.0, nw) + 8.0, py + 1.5, plw, 18.0)
+                        nw = min(name_w - plw - 8.0, QFontMetricsF(nf).horizontalAdvance(prov["name"]) + 4.0)
+                        _draw_text(p, QRectF(name_x, py, nw, 20), prov["name"], pal["text"], 14, "Segoe UI Semibold", elide=True)
+                        plrect = QRectF(name_x + nw + 8.0, py + 1.5, plw, 18.0)
                         p.setPen(Qt.NoPen)
                         p.setBrush(pal["pill_bg"])
                         p.drawRoundedRect(plrect, 5, 5)
@@ -1061,7 +1097,7 @@ class HoversageWidget(DesktopWidget):
                         bars = prov["bars"]
                         if bars:
                             for b in bars:
-                                used = float(b.get("used_percent") or 0.0)
+                                used = b["used_percent"]
                                 rem = max(0.0, min(100.0, 100.0 - used))
                                 shown = rem if show_rem else max(0.0, min(100.0, used))
                                 pct_txt = f"{format_percent(shown)}% {'left' if show_rem else 'used'}"
@@ -1076,8 +1112,9 @@ class HoversageWidget(DesktopWidget):
                                 bc = pal["danger"] if used >= 95.0 else pal["warn"] if used >= 75.0 else pal["accent"]
                                 val_c = pal["danger"] if used >= 95.0 else pal["text"]
 
-                                _draw_text(p, QRectF(px0, by, pw * 0.44, 16), str(b.get("label") or ""), pal["secondary"], 12, elide=True)
-                                _draw_text(p, QRectF(px0 + pw * 0.34, by, pw * 0.66, 16), right_txt, val_c,
+                                val_w = min(pw * 0.70, QFontMetricsF(_font(12, "Consolas", True)).horizontalAdvance(right_txt) + 3)
+                                _draw_text(p, QRectF(px0, by, pw - val_w - 6, 16), str(b.get("label") or ""), pal["secondary"], 12, elide=True)
+                                _draw_text(p, QRectF(px0 + pw - val_w, by, val_w, 16), right_txt, val_c,
                                            12, "Consolas", bold=True, align=Qt.AlignRight | Qt.AlignVCenter, elide=True)
 
                                 # 7px bar with subtle 25%/50%/75% segment notches + pace tick
@@ -1127,21 +1164,21 @@ class HoversageWidget(DesktopWidget):
             sb_y = viewport.top() + (viewport.height() - sb_h) * (self._scroll / self._max_scroll)
             p.setPen(Qt.NoPen)
             p.setBrush(pal["scrollbar"])
-            p.drawRoundedRect(QRectF(r.right() - 8.0, sb_y, 3.5, sb_h), 1.75, 1.75)
+            p.drawRoundedRect(QRectF(r.right() - 11.0, sb_y, 3.5, sb_h), 1.75, 1.75)
 
         # --- Footer Divider + Footer ---
         fy = r.bottom() - ftr_h
         p.setPen(QPen(pal["divider"], 1.0))
-        p.drawLine(QPointF(r.left(), fy), QPointF(r.right(), fy))
+        p.drawLine(QPointF(x, fy), QPointF(x + w, fy))
 
         sync_left = "Syncing…" if self._refreshing else (
             f"Synced {format_synced_ago(view.get('updated_at'), now_utc)} · {format_tokens(view['total_tokens'])} tok"
         )
-        _draw_text(p, QRectF(x, fy, w - 186.0, ftr_h), sync_left, pal["muted"], 11, elide=True)
+        _draw_text(p, QRectF(x, fy, w - 174.0, ftr_h), sync_left, pal["secondary"], 11, elide=True)
 
         # Footer buttons: Sort | Full | % Left
         btn_y = fy + (ftr_h - 24.0) / 2.0
-        mode_rect = QRectF(r.right() - 14.0 - 58.0, btn_y, 58.0, 24.0)
+        mode_rect = QRectF(x + w - 58.0, btn_y, 58.0, 24.0)
         cmp_rect = QRectF(mode_rect.left() - 6.0 - 50.0, btn_y, 50.0, 24.0)
         sort_rect = QRectF(cmp_rect.left() - 6.0 - 48.0, btn_y, 48.0, 24.0)
         self._hit_mode = mode_rect
@@ -1153,10 +1190,3 @@ class HoversageWidget(DesktopWidget):
         is_cmp = bool(self.cfg.get("compact", False))
         self._draw_footer_btn(p, cmp_rect, "Slim" if is_cmp else "Full", is_cmp, pal)
         self._draw_footer_btn(p, mode_rect, "% Left" if show_rem else "% Used", False, pal)
-
-        p.restore()
-
-        # Crisp outer border matching Hoversage window frame
-        p.setPen(QPen(pal["border"], 1.0))
-        p.setBrush(Qt.NoBrush)
-        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 14, 14)

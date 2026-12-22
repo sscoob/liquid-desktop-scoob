@@ -7,7 +7,7 @@ Fork of [Hirtou/liquid-desktop](https://github.com/Hirtou/liquid-desktop) under 
 **Glass desktop widgets and a Dynamic Island for Windows**
 **Стеклянные виджеты рабочего стола и «Динамический остров» для Windows**
 
-![version](https://img.shields.io/badge/version-0.1.2-000000?style=flat-square)
+![version](https://img.shields.io/badge/version-0.1.3-000000?style=flat-square)
 ![platform](https://img.shields.io/badge/Windows-10%20%7C%2011-ffffff?style=flat-square&labelColor=000000)
 ![python](https://img.shields.io/badge/Python-3.12-ffffff?style=flat-square&labelColor=000000)
 ![license](https://img.shields.io/badge/license-MIT-000000?style=flat-square)

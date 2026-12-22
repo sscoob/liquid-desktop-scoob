@@ -1369,7 +1369,6 @@ class Pin:
         key = (x, y, w, h)
         if self.last is not None and self.last[0] == key and np.array_equal(self.last[1], arr):
             return  # ничего не поменялось
-        self.last = (key, arr.copy())
         if self.size != (w, h):
             self._free_bitmap()
             sdc = user32.GetDC(None)
@@ -1378,20 +1377,27 @@ class Pin:
             bmi = _BMI(ctypes.sizeof(_BMI), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
             self.bits = ctypes.c_void_p()
             self.bmp = gdi32.CreateDIBSection(self.mdc, ctypes.byref(bmi), 0, ctypes.byref(self.bits), None, 0)
-            gdi32.SelectObject(self.mdc, self.bmp)
+            if not (self.mdc and self.bmp and self.bits.value and gdi32.SelectObject(self.mdc, self.bmp)):
+                self._free_bitmap()
+                return
             self.size = (w, h)
         ctypes.memmove(self.bits, arr.ctypes.data, w * h * 4)
         parent = wt.RECT()
         user32.GetWindowRect(user32.GetParent(self.hwnd), ctypes.byref(parent))
         pos, size, src = wt.POINT(x - parent.left, y - parent.top), wt.SIZE(w, h), wt.POINT(0, 0)
         sdc = user32.GetDC(None)
-        user32.UpdateLayeredWindow(self.hwnd, sdc, ctypes.byref(pos), ctypes.byref(size), self.mdc,
-                                   ctypes.byref(src), 0, ctypes.byref(_BLEND(0, 0, 255, 1)), 2)  # ULW_ALPHA
-        user32.ReleaseDC(None, sdc)
+        try:
+            if sdc and user32.UpdateLayeredWindow(self.hwnd, sdc, ctypes.byref(pos), ctypes.byref(size), self.mdc,
+                                                  ctypes.byref(src), 0, ctypes.byref(_BLEND(0, 0, 255, 1)), 2):
+                self.last = (key, arr.copy())
+        finally:
+            if sdc:
+                user32.ReleaseDC(None, sdc)
 
     def _free_bitmap(self):
+        if self.mdc:
+            gdi32.DeleteDC(self.mdc)  # Release the selected bitmap before deleting it.
         if self.bmp:
-            gdi32.DeleteDC(self.mdc)  # сначала DC (в нём выбрана картинка), потом саму картинку
             gdi32.DeleteObject(self.bmp)
         self.mdc = self.bmp = self.bits = None
         self.size = None

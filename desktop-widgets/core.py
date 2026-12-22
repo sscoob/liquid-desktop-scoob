@@ -1,6 +1,7 @@
 # Liquid Desktop — © 2026 Hirtou (https://github.com/Hirtou) · MIT License
 """Общее для всех виджетов: настройки (config.json) и окно-виджет на рабочем столе."""
 import applog
+import ipc
 import skins
 from lang import tr
 import ctypes
@@ -130,6 +131,7 @@ class Config:
                 self.data = json.load(f)
             if not isinstance(self.data, dict):
                 raise ValueError("не словарь")
+            ipc.clean_counters(self.data)
         except FileNotFoundError:
             self.data = {}
         except (OSError, ValueError):
@@ -1209,14 +1211,16 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         # Тему сменили, пока считалось прошлое стекло: оно вернулось в старой теме и запомнило фон — следующий
         # заказ видел «фон тот же» и не пересчитывал. Поэтому снимок, посчитанный в другой теме, — не «прошлый».
         self._gen_ver = getattr(self, "_gen_ver", {})
-        self._gen_ver[self.gen] = skins.version
-        last = self.last_src if getattr(self, "glass_ver", None) == skins.version else None
+        theme = skins.theme(self.glass_theme())
+        version = (skins.version, theme, fill, blur, haze, card.size())
+        self._gen_ver[self.gen] = version
+        last = self.last_src if getattr(self, "glass_ver", None) == version else None
         prev = self.theme_prev()
         try:  # поправка читаемости с прошлого кадра (glass._readable) — своя у каждого виджета
             prev.memo = self.__dict__.setdefault("_read_memo", {})
         except AttributeError:
             pass
-        args = (self.gen, card.width(), card.height(), skins.theme(self.glass_theme()), last,
+        args = (self.gen, card.width(), card.height(), theme, last,
                 (fill, blur, haze), prev)
         if self.live:
             # масштаб виджета — как лишний «dpr»: снимаем увеличенный кусок экрана, ужимаем до обычного размера
@@ -1425,7 +1429,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             self.shown_gen = gen
             self.last_src, self.glass_img, dark = payload[:3]
             self.glass_ver = ver
-            if ver != skins.version:  # посчитано в старой теме — сразу заказать заново
+            if not ver or ver[0] != skins.version or ver[1] != skins.theme(self.glass_theme()):  # посчитано в старой теме — сразу заказать заново
                 QTimer.singleShot(0, self.rebuild)
             # стекло над чистым рабочим столом (впереди ничего нет и уже секунду ничего не менялось) —
             # запоминаем: его покажем сразу, когда окно свернут (см. Activity.check)
@@ -1673,7 +1677,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
                 p.end()
                 return None
             self._chrome_key = key
-            pix = QPixmap(int(self.width() * dpr), int(self.height() * dpr))
+            pix = QPixmap(round(self.width() * dpr), round(self.height() * dpr))
             pix.setDevicePixelRatio(dpr)
             pix.fill(Qt.transparent)
             p = QPainter(pix)
@@ -2014,6 +2018,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         self.update()
 
     def set_theme(self, name):
+        self.desk_glass = None
         self.cfg["theme"] = name
         config.save()
         self.last_src = None

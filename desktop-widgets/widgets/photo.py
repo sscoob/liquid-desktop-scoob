@@ -537,6 +537,4 @@ class PhotoWidget(DesktopWidget):
                 p.setBrush(QColor(255, 255, 255, 235 if on else 110))
                 p.drawEllipse(QRectF(x + i * (d + gap), y, d, d))
         # тонкая светлая кромка поверх фото — как у стекла
-        p.setPen(QPen(QColor(255, 255, 255, 110), 1.2))
-        p.setBrush(Qt.NoBrush)
-        p.drawRoundedRect(r.adjusted(0.6, 0.6, -0.6, -0.6), RADIUS, RADIUS)
+        self._rim(p, r)

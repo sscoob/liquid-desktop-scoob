@@ -244,7 +244,7 @@ class Island(QWidget):
         self.bubble = Spring(0, 220, 0.72)    # 0..1 — капля второго дела (чуть перелетает — «отрывается»)
         self.bubble2 = Spring(0, 220, 0.72)   # 0..1 — вторая капля справа: третье дело (звонок + работающий Клод)
         self.want_bubble2 = False
-        self.bub2_w = H
+        self.bub_w, self.bub2_w = Spring(H), Spring(H)
         self.bubble2_rect = QRectF()
         self.swap = None                      # перелёт в центр: (начало, откуда — прямоугольник, какое дело)
         self.want_bubble = False              # второе дело есть — капля выйдет, когда капсула свёрнута
@@ -324,11 +324,10 @@ class Island(QWidget):
         self.anim = QTimer(self, interval=self.frame, timeout=self.step, timerType=Qt.PreciseTimer)
         self.vsync = VSync(self)
         self.vsync.tick.connect(self.on_vsync)
-        self.enter_timer = QTimer(self, singleShot=True, interval=120, timeout=lambda: self.set_hover(True))
+        self.enter_timer = QTimer(self, singleShot=True, interval=120, timeout=self.confirm_hover)
         self.leave_timer = QTimer(self, singleShot=True, interval=450, timeout=lambda: self.set_hover(False))
         self.anim.setInterval(self.frame)
-        self.place()
-        QApplication.primaryScreen().geometryChanged.connect(lambda _: self.place())
+        self.on_primary(QApplication.primaryScreen())
         # главный экран сменили (подключили монитор, закрыли крышку ноутбука) — переехать на него
         QApplication.instance().primaryScreenChanged.connect(self.on_primary)
         # горячая клавиша «спрятать / вернуть» (в config.json: "hotkey", например "ctrl+alt+i" или "win+shift+f9")
@@ -368,13 +367,35 @@ class Island(QWidget):
             self.show_toast("island", 1.4)
 
     def on_primary(self, scr):
-        if scr is not None:
-            scr.geometryChanged.connect(lambda _: self.place())
-            self.place()
+        if scr is None:
+            return
+        previous = getattr(self, "_monitor", None)
+        if previous is not None and previous is not scr:
+            try:
+                previous.geometryChanged.disconnect(self.place)
+            except RuntimeError:  # Screen already removed.
+                pass
+        if previous is not scr:
+            scr.geometryChanged.connect(self.place)
+            self._monitor = scr
+        self.place()
 
     def place(self):
-        g = QApplication.primaryScreen().geometry()
-        self.setGeometry(g.x() + (g.width() - WIN_W) // 2, g.y(), WIN_W, WIN_H)
+        g = self._monitor.geometry()
+        x = g.x() + (g.width() - WIN_W) // 2
+        self._center_x = g.x() + g.width() / 2 - x
+        self.setGeometry(x, g.y(), WIN_W, WIN_H)
+        self.bg_gen += 1
+        self.bg = None
+        if self.isVisible():
+            self.grab_bg()
+            self.update()
+
+    def capture_rect(self):
+        # Windows keeps monitor origins in physical pixels. Scale only local offsets.
+        g, k = self._monitor.geometry(), self.devicePixelRatioF()
+        return (g.x() + round((self.x() - g.x()) * k), g.y() + round((self.y() - g.y()) * k),
+                round(self.width() * k), round(self.height() * k))
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -415,6 +436,9 @@ class Island(QWidget):
             if not isinstance(own, dict):
                 own = {}
             src = {k: own.get(k, v) for k, v in LOOK_DEFAULT.items()}
+        for key, low, high in (("blur", 0, 10), ("haze", skins.HAZE_MIN, 100), ("fill", 0, 100)):
+            if type(src[key]) not in (int, float) or not low <= src[key] <= high:
+                src[key] = LOOK_DEFAULT[key]
         # тема оформления — всегда общая с виджетами (вкладка «Темы» в каталоге)
         skin = widgets.section("app").get("skin", "liquid")
         src["skin"] = skin if isinstance(skin, str) and skin in skins.SKINS else "liquid"
@@ -463,7 +487,10 @@ class Island(QWidget):
         p.end()
 
     def refresh_look(self, force=False):
-        k = max(80, min(140, int(settings.get("font_scale", 100)))) / 100
+        try:
+            k = max(80, min(140, int(settings.get("font_scale", 100)))) / 100
+        except (ValueError, TypeError, OverflowError):
+            k = 1.0
         if k != FONT_K:  # размер текста поменяли в настройках
             set_font_scale(k)
             self.warm_up()
@@ -530,9 +557,7 @@ class Island(QWidget):
             return
         self.bg_busy = True
         generation = self.bg_gen
-        k = self.devicePixelRatioF()
-        g = self.geometry()
-        rect = (round(g.x() * k), round(g.y() * k), round(g.width() * k), round(g.height() * k))
+        rect = self.capture_rect()
 
         def work():
             try:
@@ -552,9 +577,8 @@ class Island(QWidget):
         if not self.isVisible() or not self.look.get("acrylic"):
             return
         if not foreground and rect is not None:
-            k = self.devicePixelRatioF()
-            g = self.geometry()
-            x0, y0, x1, y1 = g.x() * k, g.y() * k, (g.x() + g.width()) * k, (g.y() + g.height()) * k
+            x0, y0, width, height = self.capture_rect()
+            x1, y1 = x0 + width, y0 + height
             if rect[2] <= x0 or rect[0] >= x1 or rect[3] <= y0 or rect[1] >= y1:
                 return  # окно не там, где остров
         self.bg_timer.setInterval(700)
@@ -797,6 +821,9 @@ class Island(QWidget):
 
     def wheelEvent(self, event):
         """Колесо над островом — громкость."""
+        if not self.over_island(event.position()):
+            event.ignore()
+            return
         steps = event.angleDelta().y() / 120
         if steps:
             self.audio.change(0.02 * steps)
@@ -834,8 +861,7 @@ class Island(QWidget):
         if monitor is None:
             return False
         g = QApplication.primaryScreen().geometry()
-        k = QApplication.primaryScreen().devicePixelRatio()
-        return monitor[0] == round(g.x() * k) and monitor[1] == round(g.y() * k)
+        return monitor[:2] == (g.x(), g.y())
 
     def wanted_lang(self):
         """Язык острова: свой (настройки острова) или как у виджетов."""
@@ -955,6 +981,7 @@ class Island(QWidget):
         # всплывашку уже убрали (клик, истекла), а список дел пересчитается только на опросе — её не считаем
         kinds = [k for k, _ in self.items if k != "toast" or self.toast is not None]
         if not kinds:
+            self.third = None
             return None, None
         if kinds[0] == "toast":
             first = "toast"
@@ -1043,20 +1070,26 @@ class Island(QWidget):
             self.alpha.set(1)
             self.want_bubble = bool(second) and th <= H and view[0] != "line"
             # звонок справа — пилюлей с временем; время — пилюлей под цифры
-            self.bub_w = {"call": CALL_PILL_W, "clock": CLOCK_PILL_W}.get(second, H)
-            third = getattr(self, "third", None)
+            third = self.third
             self.want_bubble2 = bool(third) and self.want_bubble
-            self.bub2_w = {"call": CALL_PILL_W, "clock": CLOCK_PILL_W}.get(third, H)
+            for kind, visible, spring, width in (
+                (second, self.want_bubble, self.bubble, self.bub_w),
+                (third, self.want_bubble2, self.bubble2, self.bub2_w),
+            ):
+                if visible:
+                    target = {"call": CALL_PILL_W, "clock": CLOCK_PILL_W}.get(kind, H)
+                    if spring.x <= 0:
+                        width.jump(target)
+                    else:
+                        width.set(target)
             st = getattr(getattr(self, "sense", None), "state", None) or {}
-            mic_dot = settings.get("privacy", True) and bool(st.get("mic") or st.get("cam"))                 and first != "call" and second not in ("call", "privacy")  # точка слева — только когда её видно
+            mic_dot = (settings.get("privacy", True) and bool(st.get("mic") or st.get("cam"))
+                       and first != "call" and second not in ("call", "privacy"))  # точка слева — только когда её видно
             self.want_wpill = bool(getattr(self, "wx", None)) and first != "weather" and th <= H and not mic_dot \
                 and view[0] != "line"
-            right = ((getattr(self, "bub_w", H) + GAP) if self.want_bubble else 0) + \
-                ((self.bub2_w + GAP) if self.want_bubble2 else 0)
-            if settings.get("always", True):  # капсула по центру: каждой стороне — своя половина окна
-                fits = tw / 2 + max(WPILL_W + GAP, right) <= WIN_W / 2 - 12
-            else:
-                fits = tw + WPILL_W + GAP + right <= WIN_W - 24
+            right = (self.bub_w.target + GAP if self.want_bubble else 0) + (
+                self.bub2_w.target + GAP if self.want_bubble2 else 0)
+            fits = tw + WPILL_W + GAP + right <= min(WIN_W, self._monitor.geometry().width()) - 24
             if self.want_wpill and not fits:  # всё равно не влезает — погоду спрятать,
                 self.want_wpill = False                                     # а не обрезать краем окна
             self.place_bubble()
@@ -1069,14 +1102,15 @@ class Island(QWidget):
                 self.old_view, self.fade = None, 0.0
             self.view = view
         if first is not None or self.isVisible():
-            if any(s.x != s.target for s in (self.w, self.h, self.bubble, self.bubble2, self.wbub, self.alpha,
-                                             self.glow)) \
-                    or self.fade < 1:
+            if any(s.x != s.target for s in self.springs()) or self.fade < 1:
                 self.go_vsync()  # пошло движение — сразу кадр в кадр с монитором
             elif not self.anim.isActive() and not self.vsync.running:
                 self.last_step = time.monotonic()
                 self.anim.start()
             self.repaint_area()
+
+    def springs(self):
+        return self.w, self.h, self.bubble, self.bubble2, self.bub_w, self.bub2_w, self.wbub, self.alpha, self.glow
 
     def go_vsync(self):
         """Движение: такт — сам монитор (DwmFlush), а не таймер: кадры не двоятся и не теряются."""
@@ -1090,11 +1124,18 @@ class Island(QWidget):
         прячутся и выдавливаются из капсулы заново, когда капля долетит."""
         if rect.isEmpty() or not kind:
             return
+        # Keep the launch offset relative to the pill while the assembly recenters.
+        self._launch_offset = rect.center().x() - self.shapes()[0].center().x()
         self.swap = (time.monotonic(), QRectF(rect), kind)
-        self.bubble.jump(0)
-        self.bubble2.jump(0)
         if kind == "weather":
             self.wbub.jump(0)
+        elif rect == self.bubble2_rect:
+            self.bubble2.jump(0)
+        elif self.bubble2.x <= 0:
+            self.bubble.jump(0)
+        for spring in (self.bubble, self.bubble2):
+            spring.k, spring.zeta = 900, 1.0
+            spring.set(0)
         self.go_vsync()
 
     def swap_progress(self):
@@ -1179,7 +1220,7 @@ class Island(QWidget):
         dt = min(1 / 30, now - self.last_step)
         self.last_step = now
         moving = False
-        for s in (self.w, self.h, self.bubble, self.bubble2, self.wbub, self.alpha, self.glow):
+        for s in self.springs():
             moving = s.step(dt) or moving
         if self.fade < 1:
             self.fade = min(1.0, self.fade + dt / 0.32)
@@ -1239,14 +1280,15 @@ class Island(QWidget):
     def shapes(self):
         """Капсула, капля второго дела и общий контур (с перемычкой, пока капля рядом)."""
         w, h, b, wb = self.w.x, self.h.x, max(0.0, self.bubble.x), max(0.0, self.wbub.x)
-        bw = getattr(self, "bub_w", H)
-        b2, bw2 = max(0.0, self.bubble2.x), self.bub2_w
+        bw = self.bub_w.x
+        b2, bw2 = max(0.0, self.bubble2.x), self.bub2_w.x
         if h < H * 0.95:  # капсула ещё (или уже) тоньше обычной — из линии / в линию: капли не торчат из полоски
             f = max(0.0, min(1.0, (h - H * 0.7) / (H * 0.25))) ** 2
             b, wb, b2 = b * f, wb * f, b2 * f
         u = self.swap_progress()
         fly = (self.swap[1], u, self.swap[2]) if self.swap else None
-        key = (round(w, 2), round(h, 2), round(b, 3), round(wb, 3), bw, round(b2, 3), bw2, round(u, 3))
+        key = (round(w, 2), round(h, 2), round(b, 3), round(wb, 3), bw, round(b2, 3), bw2, round(u, 3),
+               self._center_x, self.swap[0] if self.swap else None)
         if getattr(self, "_shape_key", None) == key:  # стоит на месте — тот же контур, не пересчитываем
             return self._shape
         self._shape_key = key
@@ -1256,42 +1298,35 @@ class Island(QWidget):
     @staticmethod
     def _neck(x1, x2, d, gap):
         """Перемычка между капсулой (край x1) и каплей (край x2, высота d): пока близко — тянется, как жидкость."""
-        neck = (H / 2) * max(0.0, 1 - gap / 7.0) * 0.75
+        radius = min(H, d) / 2
+        neck = radius * max(0.0, 1 - gap / 7.0) * 0.75
         if neck <= 0.6:
             return None
         cy = TOP + H / 2
         mid = (x1 + x2) / 2
-        bridge = QPainterPath(QPointF(x1, cy - H / 2 * 0.86))
+        bridge = QPainterPath(QPointF(x1, cy - radius * 0.86))
         bridge.quadTo(QPointF(mid, cy - neck), QPointF(x2, cy - d / 2 * 0.86))
         bridge.lineTo(QPointF(x2, cy + d / 2 * 0.86))
-        bridge.quadTo(QPointF(mid, cy + neck), QPointF(x1, cy + H / 2 * 0.86))
+        bridge.quadTo(QPointF(mid, cy + neck), QPointF(x1, cy + radius * 0.86))
         bridge.closeSubpath()
         return bridge
 
     def _shapes(self, w, h, b, wb=0.0, bw=H, b2=0.0, bw2=H, fly=None):
         """-> капсула, капля справа (второе дело), общий контур, пилюля погоды слева, вторая капля справа."""
-        if h > H + 4:  # карточка раскрыта (или растёт) — капель нет: иначе они «прилипают» к её углам
-            b = wb = b2 = 0.0
-        d = H * min(1.0, 0.3 + 0.7 * b) if b > 0.02 else 0.0
-        dw = bw * min(1.0, 0.3 + 0.7 * b) if d else 0.0  # ширина капли справа (у звонка — пилюля)
-        gap = GAP * b
-        k = min(1.0, 0.3 + 0.7 * wb) if wb > 0.02 else 0.0
-        wd, wh, wgap = WPILL_W * k, H * k, GAP * wb
-        side = wgap + wd if wd else 0
-        d2 = H * min(1.0, 0.3 + 0.7 * b2) if b2 > 0.02 and d else 0.0
-        dw2 = bw2 * min(1.0, 0.3 + 0.7 * b2) if d2 else 0.0
-        gap2 = GAP * b2
-        total = w + (gap + dw if d else 0) + (gap2 + dw2 if d2 else 0) + side
-        if settings.get("always", True):
-            left = (WIN_W - w) / 2  # «Всегда показывать»: сама капсула ровно по центру экрана, погода и капли — по бокам
-        else:
-            left = (WIN_W - total) / 2 + side
+        # Grow from zero and retract continuously as an expanded card takes over.
+        taper = max(0.0, min(1.0, 1 - (h - H) / H))
+        b, wb, b2 = (min(1.0, max(0.0, k)) * taper for k in (b, wb, b2))
+        d, dw, gap = H * b, bw * b, GAP * b
+        wd, wh, wgap = WPILL_W * wb, H * wb, GAP * wb
+        d2, dw2, gap2 = H * b2, bw2 * b2, GAP * b2
+        center = getattr(self, "_center_x", WIN_W / 2)
+        left = center - (w + gap + dw + gap2 + dw2 - wgap - wd) / 2
         # линия поднимается к краю экрана (тем выше, чем тоньше остров — переход в капсулу плавный)
         lift = max(0.0, min(1.0, (H * 0.6 - h) / (H * 0.6 - LINE_H))) * (TOP - LINE_TOP)
         pill = QRectF(left, TOP - lift, w, h)
         bub = QRectF(pill.right() + gap, TOP + (H - d) / 2, dw, d) if d else QRectF()
         wp = QRectF(pill.left() - wgap - wd, TOP + (H - wh) / 2, wd, wh) if wd else QRectF()
-        bub2 = QRectF(bub.right() + gap2, TOP + (H - d2) / 2, dw2, d2) if d2 else QRectF()
+        bub2 = QRectF(pill.right() + gap + dw + gap2, TOP + (H - d2) / 2, dw2, d2) if d2 else QRectF()
         path = QPainterPath()
         radius = min(h / 2, 30)
         path.addRoundedRect(pill, radius, radius)
@@ -1299,21 +1334,22 @@ class Island(QWidget):
             drop = QPainterPath()
             drop.addRoundedRect(bub, d / 2, d / 2)
             path = path.united(drop)
-            bridge = self._neck(pill.right() - 8, bub.left() + 6, d, gap)
+            bridge = self._neck(pill.right() - 8, bub.left() + min(6, dw / 2), d, gap)
             if bridge is not None:
                 path = path.united(bridge)
         if wd:
             drop = QPainterPath()
             drop.addRoundedRect(wp, wh / 2, wh / 2)
             path = path.united(drop)
-            bridge = self._neck(pill.left() + 8, wp.right() - 6, wh, wgap)
+            bridge = self._neck(pill.left() + 8, wp.right() - min(6, wd / 2), wh, wgap)
             if bridge is not None:
                 path = path.united(bridge)
         if d2:  # вторая капля справа — с перемычкой к первой
             drop = QPainterPath()
             drop.addRoundedRect(bub2, d2 / 2, d2 / 2)
             path = path.united(drop)
-            bridge = self._neck(bub.right() - 8, bub2.left() + 6, d2, gap2)
+            bridge = self._neck(bub.right() - min(8, dw / 2), bub2.left() + min(6, dw2 / 2),
+                                min(d, d2), gap2)
             if bridge is not None:
                 path = path.united(bridge)
         blob = QRectF()
@@ -1328,14 +1364,18 @@ class Island(QWidget):
             th = min(pill.height(), H) if card else pill.height()
             bw_, bh_ = src.width() + (tw - src.width()) * e, src.height() + (th - src.height()) * e
             bw_ = min(bw_ * stretch, max(bw_, tw))
-            cx = src.center().x() + (pill.center().x() - src.center().x()) * e
+            offset = getattr(self, "_launch_offset", src.center().x() - center)
+            cx = pill.center().x() + offset * (1 - e)
             cy = src.center().y() + (pill.top() + th / 2 - src.center().y()) * e
-            if card:  # карточка растёт — капля внутри неё, за левый край не вылезает
-                cx = max(cx, pill.left() + bw_ / 2)
             blob = QRectF(cx - bw_ / 2, cy - bh_ / 2, bw_, bh_)
             drop = QPainterPath()
             drop.addRoundedRect(blob, min(bh_ / 2, 30), min(bh_ / 2, 30))
             path = path.united(drop)
+            dx = center - path.boundingRect().center().x()
+            path.translate(dx, 0)
+            for rect in (pill, bub, wp, bub2, blob):
+                if not rect.isEmpty():
+                    rect.translate(dx, 0)
         return pill, bub, path, wp, bub2, blob
 
     # ---------- мышь ----------
@@ -1344,13 +1384,18 @@ class Island(QWidget):
         self.leave_timer.stop()
         self.hover_check(event.position())
 
+    def over_capsule(self, pos):
+        return (self.view is not None and self.view[0] != "line" and self.shapes()[0].contains(pos)
+                and self.over_island(pos) and not self.over_arrows(pos))
+
+    def confirm_hover(self):
+        # A drop may have moved under a stationary cursor during the hover delay.
+        if self.isVisible() and self.over_capsule(QPointF(self.mapFromGlobal(QCursor.pos()))):
+            self.set_hover(True)
+
     def hover_check(self, pos):
         """Раскрываться только над самой капсулой: над каплей второго дела — нет (клик по ней — поменять местами)."""
-        pill = self.shapes()[0]
-        if self.view and self.view[0] == "line":  # линия от наведения не раскрывается — только по клику
-            self.enter_timer.stop()
-            return
-        if pill.contains(pos) and not self.over_arrows(pos):
+        if self.over_capsule(pos):
             if not self.hover and not self.enter_timer.isActive():
                 self.enter_timer.start()
         else:
@@ -1395,7 +1440,7 @@ class Island(QWidget):
         if self.drag is None:
             return
         self.drag_to(event.position())
-        if self.drag == "seek" and self.music:
+        if self.drag == "seek" and self.music and "seek" in self.bars:
             sec = self.drag_value * (self.music.get("duration") or 0)
             Media.get().command("seek", sec)
             self.music = {**self.music, "position": sec, "read": time.monotonic()}
@@ -1420,11 +1465,13 @@ class Island(QWidget):
         hot = any(r.contains(pos) for r in self.buttons.values()) or self.bubble_rect.contains(pos) \
             or self.bubble2_rect.contains(pos) \
             or self.wpill_rect.contains(pos)
-        self.setCursor(Qt.PointingHandCursor if hot else Qt.ArrowCursor)
+        self.setCursor(Qt.PointingHandCursor if hot and self.over_island(pos) else Qt.ArrowCursor)
 
     def mousePressEvent(self, event):
         pos = event.position()
         self.swipe_from = None
+        if not self.over_island(pos):
+            return
         if event.button() == Qt.LeftButton and self.view and self.view[0] == "line":
             self.set_line(False)  # клик по линии — остров снова целиком
             return
@@ -1444,8 +1491,6 @@ class Island(QWidget):
             return
         if event.button() != Qt.LeftButton:
             return
-        if not self.over_island(pos):  # ореол вокруг — не остров
-            return
         kind = self.view[0] if self.view else None
         if self.wbub.x > 0.5 and self.wpill_rect.contains(pos):  # пилюля погоды — раскрыть карточку погоды
             self.open_weather_pill(pos)
@@ -1464,6 +1509,8 @@ class Island(QWidget):
             self.toast = None
             self.poll()  # сначала пересчитать дела (всплывашки уже нет), потом волна
             self.ripple(pos, self.kind_color(self.pinned))
+            return
+        if not self.shapes()[0].contains(pos):
             return
         for name, rect in self.buttons.items():
             if rect.contains(pos) and name in self.bars:  # ползунок — тянуть, без волны
@@ -1488,12 +1535,10 @@ class Island(QWidget):
 
     def over_island(self, pos):
         """Мышь над самим островом (капсула, капли, пилюля погоды, кнопки, линия), а не над ореолом вокруг."""
-        pill, bub, path, wp, bub2, blob = self.shapes()
-        if self.view and self.view[0] == "line":
+        pill, _, path, *_ = self.shapes()
+        if self.view and self.view[0] == "line" and pill.height() < H * 0.6:
             return QRectF(pill.left(), 0, pill.width(), pill.bottom() + 1).contains(pos)
-        return (path.contains(pos) or any(r.contains(pos) for r in self.buttons.values())
-                or self.bubble_rect.contains(pos) or self.bubble2_rect.contains(pos)
-                or self.wpill_rect.contains(pos))
+        return path.contains(pos)
 
     def update_pass_through(self):
         if not self.isVisible():
@@ -1528,6 +1573,8 @@ class Island(QWidget):
         if event.button() != Qt.LeftButton or not self.view:
             return
         pos = event.position()
+        if not self.over_capsule(pos):
+            return
         if any(r.contains(pos) for r in self.buttons.values()) or self.view[0] in ("toast", "line"):
             return  # кнопки и сообщения — своими кликами
         kind = self.view[0]
@@ -1651,7 +1698,8 @@ class Island(QWidget):
 
     def chrome(self, path):
         """Стекло + блик + кромка одной картинкой (кэш: форма, снимок под островом, настройки стекла)."""
-        key = (self._shape_key, self.bg_gen, tuple(sorted(self.look.items())), DARK)
+        key = (self._shape_key, self.bg_gen, self.devicePixelRatioF(), skins.version,
+               tuple(sorted(self.look.items())), DARK, self.view and self.view[0] == "line")
         if getattr(self, "_chrome_key", None) == key:
             return self._chrome_pm
         dpr = self.devicePixelRatioF()
@@ -1765,21 +1813,25 @@ class Island(QWidget):
             p.translate(area.center().x(), TOP)
             p.scale(scale, scale)
             p.translate(-area.center().x(), -TOP)
-            keep = self.buttons
-            if view is not self.view:
-                self.buttons = {}
+            # The outgoing view must not leave clickable sliders behind.
+            self.buttons, self.bars = {}, {}
             getattr(self, f"draw_{view[0]}")(p, area, view[1])
             if view is not self.view:
-                self.buttons = keep
+                self.buttons, self.bars = {}, {}
+            else:
+                transform = p.worldTransform()
+                self.buttons = {n: transform.mapRect(r).intersected(pill) for n, r in self.buttons.items()}
+                self.bars = {n: transform.mapRect(r) for n, r in self.bars.items()}
             p.restore()
         self.privacy_dot(p, pill)
-        if wp.width() > WPILL_W * 0.6 and self.wx:
+        p.setClipPath(path)
+        if wp.width() > WPILL_W * 0.6 and self.wx and self.want_wpill:
             self.wpill_rect = wp
             p.save()
             p.setOpacity(a * min(1.0, (wp.width() / WPILL_W - 0.6) / 0.4))
             self.draw_wpill(p, wp)
             p.restore()
-        if bub.height() > H * 0.6 and second:
+        if bub.height() > H * 0.6 and second and self.want_bubble and self.bubble.target:
             self.bubble_rect = bub
             p.save()
             p.setOpacity(a * min(1.0, (bub.height() / H - 0.6) / 0.4))
@@ -1798,7 +1850,7 @@ class Island(QWidget):
                     self.draw_mini(p, look, kind)
                 p.restore()
         third = getattr(self, "third", None)
-        if bub2.height() > H * 0.6 and third:
+        if bub2.height() > H * 0.6 and third and self.want_bubble2 and self.bubble2.target:
             self.bubble2_rect = bub2
             p.save()
             p.setOpacity(a * min(1.0, (bub2.height() / H - 0.6) / 0.4))
@@ -2344,7 +2396,8 @@ class Island(QWidget):
             x = r.left() + 70
             app = t.get("app", "")
             p.setFont(font(11, "Segoe UI"))
-            aw = QFontMetricsF(font(11, "Segoe UI")).horizontalAdvance(app) + 4
+            app = elide(app, p.font(), r.width() * 0.35)
+            aw = QFontMetricsF(p.font()).horizontalAdvance(app) + 4
             p.setPen(DIM)
             p.drawText(QRectF(r.right() - 18 - aw, r.top() + 13, aw, 18), Qt.AlignRight | Qt.AlignVCenter, app)
             w = r.right() - 24 - aw - x

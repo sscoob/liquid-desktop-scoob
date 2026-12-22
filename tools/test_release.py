@@ -17,7 +17,10 @@ WIDGETS, ISLAND = "desktop-widgets", "dynamic-island"
 def run():
     assert sys.version_info[:2] == (3, 12)
     assert Path(sys.executable).resolve() == (ROOT / ".venv/Scripts/python.exe").resolve()
-    for name in ("applog.py", "skins.py", "lang.py", "ipc.py", "lang_en.json", "lang_es.json", "lang_uk.json"):
+    shared = {"applog.py", "skins.py", "lang.py", "ipc.py"}
+    for app in (WIDGETS, ISLAND):
+        shared.update(p.name for p in (ROOT / app).glob("lang_*.json"))
+    for name in shared:
         assert (ROOT / WIDGETS / name).read_bytes() == (ROOT / ISLAND / name).read_bytes(), name
     build = ROOT / "build"
     build.mkdir(exist_ok=True)
@@ -35,7 +38,7 @@ def run():
            "timer": {"end": time.time() + 180}, "notes": {"visible": True, "x": 80, "y": 380}}
     (folder / WIDGETS / "config.json").write_text(json.dumps(cfg))
     (folder / ISLAND / "config.json").write_text('{"always":true,"hotkey":"ctrl+shift+alt+f11"}')
-    env = dict(os.environ, LOCALAPPDATA=str(folder), PYTHONUTF8="1")
+    env = dict(os.environ, APPDATA=str(folder), LOCALAPPDATA=str(folder), PYTHONUTF8="1")
     jobs = [subprocess.Popen([sys.executable, __file__, "child", folder.name],
                              cwd=folder / app, env=env) for app in (WIDGETS, ISLAND)]
     try:
@@ -48,7 +51,8 @@ def run():
     for app, name in ((WIDGETS, "widgets"), (ISLAND, "island")):
         log = (folder / app / (name + ".log")).read_text(encoding="utf-8")
         errors = [line for line in log.splitlines() if any(k in line for k in
-                  ("Traceback", " ERR ", " CRASH ", "чёрн", "QThread: Destroyed", "QObject::"))]
+                  ("Traceback", " ERR ", " CRASH ", "чёрн", "QThread: Destroyed", "QObject::", "QPaintDevice:",
+                   "QPainter::", "fatal exception", "Fatal Python error"))]
         print(app, len(log.splitlines()), "log lines", len(errors), "errors")
         for line in log.splitlines():
             if "Display capture matched" in line:
@@ -56,6 +60,7 @@ def run():
         assert not errors, log.splitlines()[-14:]
         assert "CHECKS PASSED" in log
     assert codes == [0, 0], codes
+    print("All release checks passed (100%)")
 
 
 def affinity(w):
@@ -147,6 +152,8 @@ def check_widgets(catalog):
 
     center = clock.rect().center()
     start = clock.mapToGlobal(center)
+    # The asynchronous glass from edit mode may still be at the old position.
+    clock.rebuild_now()
     before = clock.glass_img
     QTest.mousePress(clock, Qt.LeftButton, pos=center)
     for dx in (1, 2, 8, 14, 30, 50):
@@ -231,14 +238,178 @@ def check_widgets(catalog):
     assert vm["total_tokens"] == 1250000 and vm["tools_count"] == 1
     vm_report = hs_mod.build_view_model({"providers": list(sample.values()), "updated_at": "2026-12-22T00:00:00Z"}, {}, {})
     assert vm_report["live_count"] == 1 and vm_report["providers"][0]["name"] == "Future AI"
+    malformed = {"providers": [dict(sample["future_ai"], bars=[[], {"used_percent": "bad"}],
+                                    local_tokens={"today_tokens": "?"})]}
+    vm = hs_mod.build_view_model(malformed, {"hidden_providers": [[], 1]}, {})
+    assert not vm["providers"][0]["bars"] and vm["total_tokens"] == 0
+    data = Path(os.environ["APPDATA"]) / "Hoversage"
+    data.mkdir(exist_ok=True)
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    providers = [dict(sample["future_ai"], id=pid, name=pid.replace("_", " ").title(),
+                      fetched_at=now.isoformat(), bars=[
+                          {"label": "5h Session", "used_percent": 2, "window_seconds": 18000,
+                           "resets_at": (now + timedelta(hours=4)).isoformat()},
+                          {"label": "7d Weekly", "used_percent": 22, "window_seconds": 604800,
+                           "resets_at": (now + timedelta(days=3, hours=11)).isoformat()}])
+                 for pid in reversed(hs_mod.PROVIDER_ORDER[:14])]
+    providers[-1]["name"] = "Claude Code"
+    providers[-2]["bars"].insert(0, {"label": "Monthly", "used_percent": 100, "detail": "250/250 credits"})
+    days = {(now.astimezone().date() - timedelta(days=i)).isoformat(): v
+            for i, v in enumerate((120, 210, 65, 810, 82, 2, 63))}
+    (data / "daily_tokens.json").write_text(json.dumps({"days": days, "accounts": {"claude": days}}))
+    (data / "last_good.json").write_text(json.dumps({"providers": providers}))
     catalog.toggle(widgets.HoversageWidget)
     hs_w = catalog.instances["hoversage"]
     assert hs_w.isVisible() and affinity(hs_w) == 0
-    assert not hs_w.grab().isNull()
+    check_hoversage(hs_w, providers)
+    check_media_rims()
+    check_bitmap()
+    check_counter_config()
     hs_w.toggle_percent_mode()
     hs_w.toggle_show_collapsed()
     catalog.toggle(widgets.HoversageWidget)
     assert "hoversage" not in catalog.instances
+
+
+def check_hoversage(w, providers):
+    import core
+    import skins
+    from widgets import hoversage as hs
+    from PySide6.QtCore import QPoint
+    from PySide6.QtTest import QTest
+    from unittest.mock import Mock
+
+    assert [p["id"] for p in w._view["providers"]] == list(hs.PROVIDER_ORDER[:14])
+    assert w.card().size().toTuple() == core.grid(2, 4)
+    w._hs_version = "v0.22.1"
+    w.rebuild_now()
+    assert w.glass_img is not None and affinity(w) == 0
+    # An old in-flight result must not suppress a new theme over the same pixels.
+    w.cfg["theme"] = "light" if w.dark else "dark"
+    w.rebuild_now()
+    assert w.dark == (w.cfg["theme"] == "dark")
+    for dark in (True, False):
+        w.set_theme("dark" if dark else "light")
+        w.rebuild_now()
+        assert bool(w.dark) == dark
+        pal = hs.hs_palette({}, dark)
+        assert 0 < pal["card"].alpha() < 255 and 0 < pal["border"].alpha() < 255
+        for skin in skins.SKINS:
+            skins.apply(skin)
+            frame = w.grab()
+            assert not frame.isNull()
+            layer = w._layer_pix.toImage()
+            d = layer.devicePixelRatio() * w.scale()
+            card = w.card()
+            # No content over the glass corners, rim, or empty header.
+            for x, y in ((5, 5), (9, 6), (1, 90), (card.width() - 6, card.height() - 6), (90, 4)):
+                assert layer.pixelColor(round((card.x() + x) * d), round((card.y() + y) * d)).alpha() == 0
+            alpha = layer.pixelColor(round((card.x() + 28) * d), round((card.y() + 90) * d)).alpha()
+            assert 0 < alpha < 255
+            # Fourth segment includes all other tools, so no empty tail.
+            tail = layer.pixelColor(round((card.x() + 300) * d), round((card.y() + 112.5) * d))
+            assert tail.alpha() > 230
+            if skin == "liquid":
+                assert frame.save(f"hoversage-{w.cfg['theme']}.png")
+    skins.apply("liquid")
+    for shape, dims in (("compact", (2, 3)), ("wide", (3, 4)), ("default", (2, 4))):
+        w.set_shape(shape)
+        w.rebuild_now()
+        assert w.card().size().toTuple() == core.grid(*dims) and not w.grab().isNull()
+        assert w._hit_open.right() == w.card().x() + w.card().width() - 18
+    w.set_scale(0.9)
+    w.grab()
+    assert w._hit_cards and w._max_scroll > 0
+    wheel = Mock()
+    wheel.pixelDelta.return_value = QPoint(0, -72)
+    wheel.angleDelta.return_value = QPoint()
+    w.wheelEvent(wheel)
+    w.grab()
+    assert abs(w._scroll - 80) < 0.01 and not w._hit_periods
+    wheel.pixelDelta.return_value = QPoint()
+    wheel.angleDelta.return_value = QPoint(0, -120)
+    w.wheelEvent(wheel)
+    w.wheelEvent(wheel)
+    QTest.qWait(210)
+    assert abs(w._scroll - 184) < 0.01, w._scroll
+    w._scroll_to(0)
+    before = w.grab().toImage()
+    newer = [dict(p, bars=[dict(bar, used_percent=99) for bar in p["bars"]]) for p in providers]
+    w._on_refresh_done({"providers": newer})
+    assert w._view["providers"][0]["bars"][0]["used_percent"] == 99
+    assert w.grab().toImage() != before
+    w._on_refresh_done({"providers": providers, "updated_at": "2000-01-01T00:00:00Z"})
+    assert w._view["providers"][0]["bars"][0]["used_percent"] == 99
+    w._on_version(("obsolete", (1, 2), "v0"))
+    assert w._hs_version == "v0.22.1"
+    with patch.object(hs, "_file_sig", return_value=(7, 8)), patch.object(hs, "_read_json", return_value=None):
+        assert not w._load_files()
+        assert w._file_sigs["last_good.json"] != (7, 8)
+    w.toggle_show_collapsed()
+    w.grab()
+    key, rect = w._hit_cards[0]
+    assert w.click(rect.center()) and key not in w._local_collapsed and not w.cfg["compact"]
+    w.preview = True
+    with patch.object(w, "_check_binary_version") as check:
+        w._start_sync()
+        check.assert_not_called()
+    w.preview = False
+
+
+def check_media_rims():
+    import core
+    import widgets
+    from PySide6.QtGui import QPixmap, QColor
+    from unittest.mock import Mock
+
+    source = QPixmap(180, 180)
+    source.fill(QColor("red"))
+    for cls in (widgets.PhotoWidget, widgets.GifWidget):
+        w = cls()
+        if cls is widgets.PhotoWidget:
+            w.current = lambda *_: source.toImage()
+        else:
+            w.movie = Mock(**{"currentPixmap.return_value": source})
+        w.slide = -50
+        # Never retain the active QPainter beyond paintEvent.
+        rims = []
+        def record_rim(painter, rect):
+            rims.append(rect.toRect())
+            core.DesktopWidget._rim(w, painter, rect)
+
+        with patch.object(core.DesktopWidget, "paintEvent"), patch.object(w, "_rim", record_rim):
+            frame = w.grab().toImage()
+            assert rims == [w.card()]
+            d = frame.devicePixelRatio()
+            assert frame.pixelColor(round((w.card().x() - 6) * d), round(w.card().center().y() * d)).alpha() == 0
+        w.deleteLater()
+
+
+def check_bitmap():
+    import glass
+    from PySide6.QtGui import QImage
+    from unittest.mock import Mock
+
+    pin = glass.Pin()
+    img = QImage(16, 16, QImage.Format_ARGB32_Premultiplied)
+    img.fill(0)
+    gdi = Mock()
+    gdi.CreateDIBSection.return_value = None
+    with patch.object(pin, "ensure", return_value=True), patch.object(glass, "gdi32", gdi), \
+            patch.object(glass, "user32", Mock()), patch.object(ctypes, "memmove") as copy:
+        pin.show(img, 0, 0)
+        copy.assert_not_called()
+        gdi.DeleteDC.assert_called_once()
+        assert pin.last is None and pin.size is None
+
+
+def check_counter_config():
+    import ipc
+    data = {"timer": {"duration": 0, "left": 0, "end": []},
+            "focus": {"mode": {}, "preset": [], "done": {"count": -1}, "left": float("nan")}}
+    ipc.clean_counters(data)
+    assert data == {"timer": {"left": 0}, "focus": {}}
 
 
 def check_island(w):
@@ -290,6 +461,165 @@ def check_island(w):
     bridge.settings.data["on_streams"] = True
     w.refresh_look()
     assert affinity(w) == 0
+    check_cluster(w)
+    check_bridge()
+
+
+def check_bridge():
+    import bridge
+    import ipc
+    client = bridge.Widgets()
+    client.config_path = "fixture.json"
+    fixture = Path(client.config_path)
+    fixture.write_text('{"timer":{"left":72},"other":42}')
+    with patch.object(ipc, "alive", return_value=False), patch.object(bridge, "replace_retry", return_value=False):
+        client.patch("timer", {"left": 12})
+        assert client.section("timer")["left"] == 72
+    with patch.object(ipc, "alive", return_value=True), patch.object(ipc, "send") as send:
+        client.patch("timer", {"left": 43})
+        send.assert_called_once()
+        assert client.section("timer")["left"] == 43
+    assert json.loads(fixture.read_text())["timer"]["left"] == 72
+    client.now_checked, client.now_data = time.monotonic(), ["bad"]
+    assert client.weather_now() is None
+
+
+def check_cluster(w):
+    import island as di
+    from PySide6.QtCore import QPointF, QRectF, Qt
+    from PySide6.QtTest import QTest
+    from unittest.mock import Mock
+
+    screen = w.screen().geometry()
+    midpoint = screen.x() + screen.width() / 2
+    monitor = Mock()
+    monitor.geometry.return_value = QRectF(-1920, -120, 1280, 720)
+    fake = Mock(_monitor=monitor)
+    fake.x.return_value, fake.y.return_value = -1830, -120
+    fake.devicePixelRatioF.return_value = 1.5
+    fake.width.return_value, fake.height.return_value = 1100, 200
+    assert di.Island.capture_rect(fake) == (-1785, -120, 1650, 300)
+
+    def centered(shapes):
+        pill, right, path, left, third, blob = shapes
+        bounds = QRectF(pill)
+        for rect in (left, right, third, blob):
+            if not rect.isEmpty():
+                bounds = bounds.united(rect)
+        assert abs(w.x() + bounds.center().x() - midpoint) < 0.001, bounds
+        assert abs(path.boundingRect().center().x() - bounds.center().x()) < 0.01, bounds
+        assert QRectF(w.rect()).contains(path.boundingRect())
+
+    call = {"app": "Call", "color": "#5568ff", "since": time.time() - 662}
+    music = {"title": "Track", "artist": "Artist", "duration": 210, "position": 42,
+             "playing": False, "read": time.monotonic(), "source": ""}
+    wx = {"temp": 26, "code": 1, "city": "City"}
+    with patch.dict(di.settings.data, follow_widgets=False, look={"blur": [], "haze": {}, "fill": "?"}, font_scale=[]):
+        w.refresh_look()
+        assert w.look["blur"] == di.LOOK_DEFAULT["blur"]
+    w.refresh_look()
+    with patch.dict(di.settings.data, privacy=False, line=False), patch.object(w, "call_now", return_value=call), \
+            patch.object(w, "music", music), patch.object(w, "agent", ("claude", "think", {})), \
+            patch.object(w, "go_vsync"), patch.object(w, "poll"):
+        w.swap = w.pinned = w.peek_kind = w.toast = None
+        w.hover = False
+        w.peek_until = w.mini_until = 0
+
+        def settle(kinds, weather=False, expand=False):
+            states = {"timer": "run", "focus": "work", "agent": "think", "music": "pause", "toast": "notif"}
+            w.items = [(kind, states.get(kind, "on")) for kind in kinds]
+            w.wx, w.hover = wx if weather else None, expand
+            w.retarget()
+            for _ in range(3):  # The second drop waits for the first.
+                for spring in w.springs():
+                    spring.jump(spring.target)
+                w.place_bubble()
+            w.fade = 1.0
+            frame = w.grab()
+            shapes = w.shapes()
+            centered(shapes)
+            pill, right, path, left, third, _ = shapes
+            assert w.over_island(pill.center()) and not w.over_island(QPointF(1, 1))
+            for actual, hit in ((left, w.wpill_rect), (right, w.bubble_rect), (third, w.bubble2_rect)):
+                assert actual == hit, (actual, hit)
+                if not actual.isEmpty():
+                    assert w.over_island(actual.center())
+                    assert not w.over_island(actual.topLeft())
+            return frame
+
+        for always in (True, False):
+            di.settings.data["always"] = always
+            for kinds in (["clock"], ["clock", "call"], ["call", "clock", "music"]):
+                for weather in (False, True):
+                    frame = settle(kinds, weather)
+                    assert w.wpill_rect.isEmpty() != weather
+                    assert w.bubble_rect.isEmpty() == (len(kinds) < 2)
+                    assert w.bubble2_rect.isEmpty() == (len(kinds) < 3)
+                    if kinds[0] == "call" and always:
+                        assert frame.save("cluster-weather.png" if weather else "cluster.png")
+        for rect in (w.bubble2_rect, w.bubble_rect, w.wpill_rect):
+            w.hover_check(rect.center())
+            assert not w.enter_timer.isActive()
+        w.hover_check(w.shapes()[0].center())
+        assert w.enter_timer.isActive()
+        w.enter_timer.stop()
+        wheel = Mock()
+        wheel.position.return_value = QPointF(1, 1)
+        with patch.object(w.audio, "change") as change:
+            w.wheelEvent(wheel)
+            change.assert_not_called()
+        QTest.mouseClick(w, Qt.LeftButton, pos=w.bubble2_rect.center().toPoint())
+        assert w.pinned == "music" and w.swap[2] == "music"
+        for i in range(51):
+            t = i / 50
+            centered(w._shapes(204, di.H, 1 - t, 1, 64, fly=(w.swap[1], t, "music")))
+        w.pinned = w.swap = None
+        settle(["call", "clock", "music"], True)
+        QTest.mouseClick(w, Qt.LeftButton, pos=w.wpill_rect.center().toPoint())
+        assert w.peek_kind == "weather" and w.swap[2] == "weather"
+        for i in range(51):
+            t = i / 50
+            centered(w._shapes(204 + 180 * t, di.H + 128 * t, 1 - t, 0, 64, 1 - t, 36,
+                                fly=(w.swap[1], t, "weather")))
+        w.peek_until, w.peek_kind, w.swap = 0, None, None
+        prev = None
+        for i in range(101):
+            t = i / 100
+            shapes = w._shapes(204, di.H, t, 0, 92, t, 64)
+            centered(shapes)
+            x = shapes[0].left()
+            assert prev is None or abs(prev - x) < 1
+            prev = x
+            centered(w._shapes(204, di.H + t * 100, 1 - t, 1 - t, 92, 1 - t, 64))
+        for key in (0.8, 1.4):
+            with patch.object(di, "FONT_K", key):
+                for view in list(di.SIZES) + [("toast", k) for k in di.TOASTS]:
+                    width, height = w.view_size(view)
+                    centered(w._shapes(width, height, 1, 1, 92, 1, 64))
+        for kind in ("call", "music", "weather", "agent", "timer", "focus"):
+            settle([kind, "clock"], True, True)
+            assert w.bubble_rect.isEmpty() and w.wpill_rect.isEmpty()
+            if kind == "music":
+                assert w.buttons["seek"].contains(w.bars["seek"].center())
+        settle(["music", "clock"])
+        w.fade = 0.4
+        w.grab()
+        pill = w.shapes()[0]
+        scale = 0.94 + 0.06 * di.ease((w.fade - 0.25) / 0.75)
+        assert abs(w.buttons["next"].height() - pill.height() * scale) < 0.01
+        w.old_view, w.fade = ("music", True), 0.1
+        w.grab()
+        assert not w.bars and not w.buttons
+        w.toast = {"kind": "notif", "title": "Test", "app": "Long " * 50, "text": "Notice"}
+        settle(["toast", "clock"], True)
+        w.toast = None
+        di.settings.data["line"] = True
+        settle(["clock", "music"], True)
+        assert w.view[0] == "line" and w.over_island(QPointF(w._center_x, 0))
+        assert not w.over_island(QPointF(w._center_x, 15))
+        w.items = []
+        assert w.primary() == (None, None) and w.third is None
+    w.poll()
 
 
 def check_release():
@@ -307,7 +637,10 @@ def check_release():
         assert f"DropRun('LiquidDesktopScoob{item}')" in installer
     assert "Programs\\LiquidDesktopScoob" in installer
     assert repo in bugreport.build_url()
-    assert "0.1.2" in bugreport.version()
+    import applog
+    assert "0.1.3" in bugreport.version() and applog._version(str(Path.cwd())).startswith("0.1.3 ")
+    assert "AppVersion=0.1.3 " in installer and "AppVerName=Liquid Desktop Scoob 0.1.3" in installer
+    assert "version-0.1.3-" in (ROOT / "README.md").read_text("utf-8")
     assert mods.check_entry(json.loads((ROOT / "mods/index.json").read_text("utf-8"))["mods"][0])
     for source in (repo, "Hirtou/liquid-desktop"):
         client = Mock(build="20261220.0100")
@@ -346,6 +679,8 @@ def child(token):
         main.ISLAND_SERVER += token
         main.sections.ISLAND_SERVER += token
         main.watch_island = lambda app: None
+        from widgets import hoversage
+        hoversage.find_hoversage_exe = lambda: None
     else:
         import bridge
         assert bridge.SERVER == "LiquidDesktopScoob-Widgets"
@@ -354,8 +689,13 @@ def child(token):
 
     class TestApp(main.QApplication):
         def exec(self):
+            deadline = time.monotonic() + 24
+
             def check():
                 try:
+                    if not widgets and not ipc.alive(bridge.SERVER) and time.monotonic() < deadline:
+                        QTimer.singleShot(100, check)
+                        return
                     assert ipc.alive(main.SERVER)
                     if widgets:
                         target = next(w for w in self.topLevelWidgets() if isinstance(w, main.Catalog))
@@ -370,11 +710,17 @@ def child(token):
                         assert bridge.widgets.running()
                         bridge.widgets.patch("focus", {"left": 123})
                     self.target = target
+                    QTimer.singleShot(1500, finish)
                 except Exception as err:
                     applog.error("check", err)
                     self.exit(1)
 
             def finish():
+                if (widgets and time.monotonic() < deadline and
+                        (main.config.section("focus").get("left") != 123
+                         or main.config.section("timer").get("left") != 42)):
+                    QTimer.singleShot(100, finish)
+                    return
                 try:
                     if widgets:
                         assert main.config.section("timer")["left"] == 42
@@ -392,7 +738,6 @@ def child(token):
                     self.exit(1)
 
             QTimer.singleShot(3000, check)
-            QTimer.singleShot(10000, finish)
             return super().exec()
 
     main.QApplication = TestApp

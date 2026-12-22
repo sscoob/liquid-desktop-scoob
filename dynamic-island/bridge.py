@@ -113,6 +113,7 @@ class Widgets:
                 with open(self.config_path, encoding="utf-8-sig") as f:
                     data = json.load(f)
                 if isinstance(data, dict):
+                    ipc.clean_counters(data)
                     self.cfg = {k: v for k, v in data.items() if isinstance(v, dict)}
                     self.cfg_mtime = m
             except (OSError, ValueError):
@@ -134,33 +135,38 @@ class Widgets:
 
     def patch(self, name, changes):
         """Поменять раздел: {ключ: значение}, None — убрать ключ."""
-        sec = self.section(name)
-        for k, v in changes.items():  # сразу у себя — чтобы нарисовать без ожидания
-            if v is None:
-                sec.pop(k, None)
-            else:
-                sec[k] = v
-        if self.running():
-            ipc.send(SERVER, "cfg " + json.dumps({"section": name, "set": changes}, ensure_ascii=False))
-            return
-        try:
-            with open(self.config_path, encoding="utf-8-sig") as f:
-                data = json.load(f)
-        except (OSError, ValueError):
-            return
-        if not isinstance(data, dict) or not isinstance(data.get(name, {}), dict):
-            return
-        part = data.setdefault(name, {})
+        # Recheck at write time. A cached result can outlive a restart of the other app.
+        self.alive, self.alive_checked = ipc.alive(SERVER), time.monotonic()
+        if self.alive:
+            part = self.section(name)
+        else:
+            try:
+                with open(self.config_path, encoding="utf-8-sig") as f:
+                    data = json.load(f)
+            except (OSError, ValueError):
+                return
+            if not isinstance(data, dict) or not isinstance(data.get(name, {}), dict):
+                return
+            part = data.setdefault(name, {})
         for k, v in changes.items():
             if v is None:
                 part.pop(k, None)
             else:
                 part[k] = v
+        if self.alive:
+            ipc.send(SERVER, "cfg " + json.dumps({"section": name, "set": changes}, ensure_ascii=False))
+            return
         tmp = self.config_path + ".island.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=1)
-        replace_retry(tmp, self.config_path)
-        self.cfg, self.cfg_mtime = data, os.path.getmtime(self.config_path)
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=1)
+            if not replace_retry(tmp, self.config_path):
+                return
+            self.cfg_mtime = os.path.getmtime(self.config_path)
+        except OSError:
+            return
+        ipc.clean_counters(data)
+        self.cfg = {k: v for k, v in data.items() if isinstance(v, dict)}
 
     def claude_status(self):
         try:
@@ -189,9 +195,10 @@ class Widgets:
                         self.now_data = json.load(f)
                     self.now_mtime = m
             except (OSError, ValueError):
-                self.now_data = None
+                self.now_data = self.now_mtime = None
         snap = getattr(self, "now_data", None)
-        if not snap or time.time() - snap.get("updated", 0) > 2 * 3600:
+        if (not isinstance(snap, dict) or type(snap.get("temp")) is not int
+                or type(snap.get("updated")) not in (float, int) or not snap["updated"] >= time.time() - 7200):
             return None
         return snap
 
@@ -211,7 +218,8 @@ class Widgets:
             self.alert_mtime = m
         except (OSError, ValueError):
             return None
-        if not alert.get("key") or time.time() - alert.get("updated", 0) > 20 * 60:
+        if (not isinstance(alert, dict) or not alert.get("key") or type(alert.get("updated")) not in (int, float)
+                or not alert["updated"] >= time.time() - 20 * 60):
             return None  # пусто или старое (прогноз мог уже сбыться)
         return alert
 

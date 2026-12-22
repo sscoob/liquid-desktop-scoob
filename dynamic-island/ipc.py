@@ -12,6 +12,7 @@
 Обе программы читают команду целиком, когда отправитель отключился, — простая запись в канал им подходит.
 """
 import ctypes
+import sys
 import threading
 import time
 
@@ -51,3 +52,24 @@ def send(name, data):
                     continue
                 return
     threading.Thread(target=work, daemon=True, name="ipc-send").start()
+
+
+def clean_counters(data):
+    """Validate shared timer and focus fields before either app uses them in arithmetic."""
+    for name in ("timer", "focus"):
+        section = data.get(name)
+        if not isinstance(section, dict):
+            continue
+        for key in ("end", "left", "duration"):
+            value = section.get(key)
+            if type(value) not in (float, int) or not 0 <= value <= sys.float_info.max or (key == "duration" and not value):
+                section.pop(key, None)
+        if name == "focus":
+            if section.get("mode") not in ("work", "break"):
+                section.pop("mode", None)
+            if not isinstance(section.get("preset"), str):
+                section.pop("preset", None)
+            done = section.get("done")
+            if (not isinstance(done, dict) or not isinstance(done.get("day"), str)
+                    or type(done.get("count")) is not int or done["count"] < 0):
+                section.pop("done", None)
