@@ -79,13 +79,15 @@ def paint_glass(p, box, radius, sid, small=False, glow_size=50, light=False):
         skins.bevel(p, path, box, dark, min(0.8, 0.7 * box.height() / 102))
     if custom:
         rg = skins.qt_gradient(spec["rim"], box)
+    elif s["rim"] and s["rim"][0] == "prism":
+        rg = skins.prism_gradient(box, dark, s["rim"][1])
     else:
         rg = QLinearGradient(box.topLeft(), box.bottomLeft())
         for at, c in ((0, rim[0]), (1, rim[1])):
             c = QColor(c)
             c.setAlpha(240 if glow is not None else 150 if c.alpha() == 255 else c.alpha())
             rg.setColorAt(at, c)
-    p.setPen(QPen(rg, (1.8 if glowing else 1.0) if not small else 1.2))
+    p.setPen(QPen(rg, (1.8 if glowing else 1.4 if s["rim"] and s["rim"][0] == "prism" else 1.0) if not small else 1.2))
     p.setBrush(Qt.NoBrush)
     p.drawPath(path)
     if s.get("lights"):  # гирлянда «Ёлки» — неподвижная

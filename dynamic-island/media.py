@@ -317,27 +317,36 @@ def glyph(p, name, c, color, playing):
 
 def toggle_glyph(p, name, c, color, one):
     """🔀 — две скрещённые стрелки, 🔁 — петля со стрелкой (с «1» — повтор трека)."""
-    pen = QPen(color, 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    pen = QPen(color, 1.75, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
     p.setPen(pen)
     p.setBrush(Qt.NoBrush)
     x, y = c.x(), c.y()
     if name == "shuffle":
-        for y0, y1 in ((-4, 4), (4, -4)):
-            path = QPainterPath(QPointF(x - 7, y + y0))
-            path.cubicTo(QPointF(x - 1, y + y0), QPointF(x + 1, y + y1), QPointF(x + 6, y + y1))
+        for y0, y1 in ((-4.2, 4.2), (4.2, -4.2)):
+            path = QPainterPath(QPointF(x - 6.8, y + y0))
+            path.cubicTo(QPointF(x - 1.2, y + y0), QPointF(x + 1.2, y + y1), QPointF(x + 6.2, y + y1))
             p.drawPath(path)
-            p.drawPolyline([QPointF(x + 3.5, y + y1 - 2.5), QPointF(x + 6.5, y + y1), QPointF(x + 3.5, y + y1 + 2.5)])
+            p.drawPolyline([QPointF(x + 3.6, y + y1 - 2.6), QPointF(x + 6.6, y + y1), QPointF(x + 3.6, y + y1 + 2.6)])
         return
-    path = QPainterPath()
-    path.addRoundedRect(QRectF(x - 7, y - 5, 14, 10), 3.5, 3.5)
-    p.drawPath(path)
-    p.drawPolyline([QPointF(x + 0.5, y - 7.5), QPointF(x + 3, y - 5), QPointF(x + 0.5, y - 2.5)])
+    # Open opposing repeat loop (top goes right with >, bottom goes left with <)
+    top = QPainterPath(QPointF(x - 6.8, y - 0.6))
+    top.lineTo(QPointF(x - 6.8, y - 2.4))
+    top.quadTo(QPointF(x - 6.8, y - 4.8), QPointF(x - 4.2, y - 4.8))
+    top.lineTo(QPointF(x + 5.6, y - 4.8))
+    p.drawPath(top)
+    p.drawPolyline([QPointF(x + 3.1, y - 7.3), QPointF(x + 5.9, y - 4.8), QPointF(x + 3.1, y - 2.3)])
+    bot = QPainterPath(QPointF(x + 6.8, y + 0.6))
+    bot.lineTo(QPointF(x + 6.8, y + 2.4))
+    bot.quadTo(QPointF(x + 6.8, y + 4.8), QPointF(x + 4.2, y + 4.8))
+    bot.lineTo(QPointF(x - 5.6, y + 4.8))
+    p.drawPath(bot)
+    p.drawPolyline([QPointF(x - 3.1, y + 2.3), QPointF(x - 5.9, y + 4.8), QPointF(x - 3.1, y + 7.3)])
     if one:
         p.setPen(Qt.NoPen)
         p.setBrush(color)
-        p.drawEllipse(QPointF(x, y + 0.5), 3.6, 3.6)
+        p.drawEllipse(QPointF(x, y), 3.8, 3.8)
         f = QFont("Segoe UI Semibold")
         f.setPixelSize(7)
         p.setFont(f)
         p.setPen(QColor("#0b2615"))
-        p.drawText(QRectF(x - 4, y - 3.5, 8, 8), Qt.AlignCenter, "1")
+        p.drawText(QRectF(x - 4, y - 4, 8, 8), Qt.AlignCenter, "1")

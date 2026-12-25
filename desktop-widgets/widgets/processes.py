@@ -4,7 +4,7 @@ import threading
 
 import ctypes
 import psutil
-from PySide6.QtCore import QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter
 
 from core import DesktopWidget, activity, grid, open_uri
@@ -79,6 +79,9 @@ class ProcessesWidget(DesktopWidget):
         self.apply_shape()
         self.rows, self.percent = [], 0.0
         self.busy_read = False
+        self._hover_row = -1
+        self._row_rects = []
+        self.setMouseTracking(True)
         self.loaded.connect(self.show_rows)
         self.timer = QTimer(self, interval=5000, timeout=self.refresh)
         self.timer.start()
@@ -86,6 +89,22 @@ class ProcessesWidget(DesktopWidget):
 
     def double_click(self):
         open_uri("taskmgr.exe")
+
+    def mouseMoveEvent(self, event):
+        super().mouseMoveEvent(event)
+        if self._drag is not None:
+            return
+        pos = event.position() / self.scale()
+        hit = next((i for i, rr in enumerate(self._row_rects) if rr.contains(pos)), -1)
+        if hit != self._hover_row:
+            self._hover_row = hit
+            self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if self._hover_row != -1:
+            self._hover_row = -1
+            self.update()
 
     def refresh(self, force=False):
         if self.busy_read or (not force and activity.covered(self)):
@@ -116,14 +135,32 @@ class ProcessesWidget(DesktopWidget):
         cw = kit.chip(p, r, tr("память {:.0f}%").format(self.percent), color, dark)
         x, w = r.left() + 18, r.width() - 36
         kit.text(p, QRectF(x, r.top() + 14, w - cw, 22), tr("Процессы"), fg, 16, "Segoe UI Semibold")
-        step = 24 if self.shape() == "full" else 30
+        step = 26 if self.shape() == "full" else 31
         room = int((r.bottom() - 12 - (r.top() + 44)) // step)
         rows = self.rows[:room]
         total = rows[0][1] if rows else 1
+        self._row_rects = []
         for i, (name, rss) in enumerate(rows):
             y = r.top() + 44 + i * step
-            kit.text(p, QRectF(x, y, w * 0.62, 15), name, fg, 12, elide=True)
-            kit.text(p, QRectF(x, y, w, 15), size(rss), dim, 11, align=Qt.AlignRight | Qt.AlignVCenter)
-            kit.bar(p, QRectF(x, y + 16, w, 6), rss / total, COLORS[i % len(COLORS)], track)
+            row_r = QRectF(x - 6, y - 2, w + 12, step - 2)
+            self._row_rects.append(row_r)
+            if i == self._hover_row:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(255, 255, 255, 22 if dark else 95))
+                p.drawRoundedRect(row_r, 7, 7)
+            col = COLORS[i % len(COLORS)]
+            dc = QPointF(x + 4, y + 7.5)
+            halo = QColor(col)
+            halo.setAlpha(65)
+            p.setPen(Qt.NoPen)
+            p.setBrush(halo)
+            p.drawEllipse(dc, 4.8, 4.8)
+            p.setBrush(col)
+            p.drawEllipse(dc, 2.7, 2.7)
+            kit.text(p, QRectF(x + 13, y, w * 0.60, 15), name, fg, 12, "Segoe UI Semibold" if i == 0 else "Segoe UI",
+                     elide=True)
+            kit.text(p, QRectF(x, y, w, 15), size(rss), fg if i == self._hover_row else dim, 11,
+                     "Bahnschrift SemiBold", align=Qt.AlignRight | Qt.AlignVCenter)
+            kit.bar(p, QRectF(x, y + 17, w, 5.5), rss / total, col, track)
         if not rows:
             kit.text(p, QRectF(x, r.top() + 44, w, 18), tr("Считаю…"), dim)

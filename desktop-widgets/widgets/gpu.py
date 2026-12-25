@@ -3,20 +3,24 @@
 (она тянет библиотеку драйвера на ~22 МБ, и выгрузить её нельзя), нет и её — через nvidia-smi
 (без окна консоли). AMD Radeon и Intel — средствами самой Windows (widgets/gpu_any.py), как Диспетчер задач.
 Ничего не нашлось — так и пишем."""
+from collections import deque
 import applog
 from lang import tr
 import ctypes
+import math
 import os
 import subprocess
 import threading
 
-from PySide6.QtCore import QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QConicalGradient, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen
 
 from core import DesktopWidget, activity, grid, open_uri
+from widgets import kit
 
 GREEN, AMBER, RED, NVIDIA = QColor("#4ade80"), QColor("#ffb547"), QColor("#ff5a5f"), QColor("#76b900")
 BRAND = {"amd": QColor("#ed1c24"), "intel": QColor("#0f7ddb")}  # цвет кольца по марке; остальное — зелёный NVIDIA
+BRAND2 = {"amd": QColor("#ff7a59"), "intel": QColor("#38bdf8"), "nvidia": QColor("#a3e635")}
 FIELDS = "name,utilization.gpu,temperature.gpu,memory.used,memory.total,power.draw,fan.speed"
 
 
@@ -261,6 +265,9 @@ class GpuWidget(DesktopWidget):
         self.apply_shape()
         self.data = None
         self.fetching = False  # не busy: так у DesktopWidget зовётся «стекло считается»
+        self._history = deque(maxlen=24)
+        self._disp = None
+        self._anim = QTimer(self, interval=24, timeout=self._step_anim)
         self.loaded.connect(self.on_data)
         self.timer = QTimer(self, interval=2000, timeout=self.refresh)
         self.timer.start()
@@ -280,9 +287,40 @@ class GpuWidget(DesktopWidget):
 
     def on_data(self, data):
         self.fetching = False
+        if data and "error" not in data:
+            load = float(data.get("load") or 0.0)
+            self._history.append(load)
+            target = (load, float(data.get("temp") or 0.0), float(data.get("mem") or 0.0))
+            if self._disp is None or getattr(self, "preview", False):
+                self._disp = list(target)
+            elif any(abs(a - b) > 0.25 for a, b in zip(self._disp, target)):
+                if not self._anim.isActive():
+                    self._anim.start()
         if data != self.data:
             self.data = data
             self.update()
+
+    def _step_anim(self):
+        d = self.data
+        if not d or "error" in d or self._disp is None or not self.isVisible():
+            self._anim.stop()
+            return
+        target = (float(d.get("load") or 0.0), float(d.get("temp") or 0.0), float(d.get("mem") or 0.0))
+        moved = False
+        for i, t in enumerate(target):
+            diff = t - self._disp[i]
+            if abs(diff) > 0.2:
+                self._disp[i] += diff * 0.26
+                moved = True
+            else:
+                self._disp[i] = t
+        if not moved:
+            self._anim.stop()
+        self.update()
+
+    def closeEvent(self, event):
+        self._anim.stop()
+        super().closeEvent(event)
 
     def double_click(self):
         open_uri("taskmgr.exe")
@@ -293,36 +331,47 @@ class GpuWidget(DesktopWidget):
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         r = QRectF(self.card())
         dark = bool(self.dark)
-        fg = QColor("#ededf0") if dark else QColor("#151517")
-        dim = QColor(fg)
-        dim.setAlpha(140)
+        fg, dim, track = kit.ink(self)
         d = self.data or {}
         if not d or "error" in d:
             p.setPen(dim)
             p.drawText(r, Qt.AlignCenter, d.get("error", tr("загрузка…")) if d else tr("загрузка…"))
             return
-        load = d["load"] or 0
+        disp = self._disp if (self._disp is not None and not getattr(self, "preview", False)) else (
+            float(d["load"] or 0.0), float(d["temp"] or 0.0), float(d["mem"] or 0.0)
+        )
+        load = max(0.0, min(100.0, disp[0]))
+        t_val = disp[1] if d["temp"] is not None else None
+        mem_val = disp[2] if d["mem"] is not None else 0.0
 
-        # слева: кольцо загрузки
+        # слева: объёмное кольцо загрузки с делениями и свечением
         if self.shape() == "ring":
             tile = r.adjusted(14, 14, -14, -14)
         else:
-            side = r.height() - 56
-            tile = QRectF(r.left() + 14, r.center().y() - side / 2, side, side)
+            side = r.height() - 52
+            tile = QRectF(r.left() + 14, r.center().y() - side / 2 - 7, side, side)
         c, R = tile.center(), tile.width() / 2 - 10
-        track = QColor(fg)
-        track.setAlpha(30)
-        p.setPen(QPen(track, 12, Qt.SolidLine, Qt.RoundCap))
-        p.setBrush(Qt.NoBrush)
-        p.drawEllipse(c, R, R)
-        if load > 0:
-            p.setPen(QPen(BRAND.get(d.get("vendor"), NVIDIA), 12, Qt.SolidLine, Qt.RoundCap))
-            p.drawArc(QRectF(c.x() - R, c.y() - R, 2 * R, 2 * R), 90 * 16, int(-load / 100 * 360 * 16))
+        vendor = d.get("vendor", "nvidia")
+        c1 = RED if load >= 92 else AMBER if load >= 80 else BRAND.get(vendor, NVIDIA)
+        c2 = AMBER if load >= 92 else QColor("#fde047") if load >= 80 else BRAND2.get(vendor, QColor("#a3e635"))
+
+        # Subtle inner dial ticks inside the gauge ring
+        tick_r0, tick_r1 = R - 9.0, R - 13.0
+        for i in range(24):
+            ang = -math.pi / 2 + 2 * math.pi * i / 24
+            active = (i / 24.0) * 100.0 <= load and load > 0
+            tc = QColor(c2 if active else fg)
+            tc.setAlpha(155 if active else (34 if dark else 40))
+            p.setPen(QPen(tc, 1.3 if i % 6 == 0 else 1.0, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(c.x() + math.cos(ang) * tick_r0, c.y() + math.sin(ang) * tick_r0),
+                       QPointF(c.x() + math.cos(ang) * tick_r1, c.y() + math.sin(ang) * tick_r1))
+
+        kit.ring(p, c, R, load / 100.0, c1, track, width=11, color2=c2)
         big = QFont("Bahnschrift SemiBold")
-        big.setPixelSize(int(R * 0.55))
+        big.setPixelSize(int(R * 0.54))
         p.setFont(big)
         p.setPen(fg)
-        p.drawText(QRectF(c.x() - R, c.y() - R * 0.45, 2 * R, R * 0.6), Qt.AlignCenter, f"{load:.0f}%")
+        p.drawText(QRectF(c.x() - R, c.y() - R * 0.44, 2 * R, R * 0.6), Qt.AlignCenter, f"{load:.0f}%")
         tiny = QFont("Segoe UI")
         tiny.setPixelSize(11)
         p.setFont(tiny)
@@ -332,25 +381,12 @@ class GpuWidget(DesktopWidget):
         if self.shape() == "ring":
             return
 
-        # справа: заголовок, чип температуры, полоски, счётчики
-        x = tile.right() + 16
+        # справа: заголовок, чип температуры, градиентные полоски, стеклянные плашки мощности и вентилятора
+        x = tile.right() + 14
         w = r.right() - 16 - x
         t = d["temp"]
         chip, color = (tr("горячая"), RED) if t and t >= 80 else (tr("тёплая"), AMBER) if t and t >= 65 else (tr("холодная"), GREEN)
-        cf = QFont("Segoe UI Semibold")
-        cf.setPixelSize(11)
-        cw = QFontMetricsF(cf).horizontalAdvance(chip) + 24
-        pill = QRectF(r.right() - 16 - cw, r.top() + 15, cw, 20)
-        bg = QColor(color)
-        bg.setAlpha(55 if dark else 70)
-        p.setPen(Qt.NoPen)
-        p.setBrush(bg)
-        p.drawRoundedRect(pill, 10, 10)
-        p.setBrush(color)
-        p.drawEllipse(QRectF(pill.left() + 8, pill.center().y() - 3.5, 7, 7))
-        p.setFont(cf)
-        p.setPen(color.lighter(130) if dark else color.darker(170))
-        p.drawText(pill.adjusted(19, 0, -6, 0), Qt.AlignVCenter | Qt.AlignLeft, chip)
+        cw = kit.chip(p, r, chip, color, dark)
         title = QFont("Segoe UI Semibold")
         title.setPixelSize(16)
         p.setFont(title)
@@ -360,13 +396,13 @@ class GpuWidget(DesktopWidget):
         p.setPen(dim)
         p.drawText(QRectF(x, r.top() + 36, w, 16), Qt.AlignLeft | Qt.AlignVCenter,
                    QFontMetricsF(tiny).elidedText(d["name"], Qt.ElideRight, w))
-        mem, total = d["mem"] or 0, d["mem_total"] or 1
-        self._bar(p, x, r.top() + 58, w, tr("Температура {:.0f}°").format(t) if t is not None else tr("Температура —"),
-                  (t or 0), heat(t), fg, dim)
-        self._bar(p, x, r.top() + 90, w, tr("Память {:.1f}/{:.0f} ГБ").format(mem / 1024, total / 1024), mem / total * 100,
-                  QColor("#60a5fa"), fg, dim)
-        num = QFont("Bahnschrift SemiBold")
-        num.setPixelSize(16)
+        total = d["mem_total"] or 1
+        self._bar(p, x, r.top() + 56, w, tr("Температура"),
+                  f"{t:.0f}°" if t is not None else "—", (t_val or 0), heat(t), fg, dim, track)
+        self._bar(p, x, r.top() + 87, w, tr("Память"),
+                  f"{mem_val / 1024:.1f}/{total / 1024:.0f} " + tr("{:.0f} ГБ").format(0).split()[-1],
+                  mem_val / total * 100, QColor("#60a5fa"), fg, dim, track)
+
         if d["power"] is not None:
             power = tr("{:.0f} Вт").format(d['power'])
         elif d.get("power_pct") is not None:  # NVAPI без лимита в ваттах — доля от лимита
@@ -377,27 +413,76 @@ class GpuWidget(DesktopWidget):
             fan = tr("{:.0f} об/мин").format(d['fan_rpm'])
         else:
             fan = f"{d['fan']:.0f}%" if d["fan"] is not None else "—"
+
+        pill_gap = 8.0
+        pill_w = (w - pill_gap) / 2
+        pill_h = 34.0
+        pill_y = r.bottom() - 46.0
+        pill_bg = QColor(255, 255, 255, 18 if dark else 110)
+        pill_edge = QColor(255, 255, 255, 30 if dark else 160)
+        num = QFont("Bahnschrift SemiBold")
+        num.setPixelSize(14)
+        sub_f = QFont("Segoe UI")
+        sub_f.setPixelSize(10)
         for i, (value, label) in enumerate(((power, tr("мощность")), (fan, tr("вентилятор")))):
-            cx = x + i * w / 2
+            pr = QRectF(x + i * (pill_w + pill_gap), pill_y, pill_w, pill_h)
+            p.setPen(QPen(pill_edge, 1.0))
+            p.setBrush(pill_bg)
+            p.drawRoundedRect(pr, 9, 9)
             p.setFont(num)
             p.setPen(fg)
-            p.drawText(QRectF(cx, r.bottom() - 40, w / 2, 20), Qt.AlignLeft | Qt.AlignVCenter, value)
-            p.setFont(tiny)
+            p.drawText(QRectF(pr.left() + 8, pr.top() + 2, pr.width() - 16, 17), Qt.AlignLeft | Qt.AlignVCenter,
+                       QFontMetricsF(num).elidedText(value, Qt.ElideRight, pr.width() - 16))
+            p.setFont(sub_f)
             p.setPen(dim)
-            p.drawText(QRectF(cx, r.bottom() - 22, w / 2, 14), Qt.AlignLeft | Qt.AlignVCenter, label)
+            p.drawText(QRectF(pr.left() + 8, pr.top() + 18, pr.width() - 16, 13), Qt.AlignLeft | Qt.AlignVCenter, label)
+
+        # Subtle live GPU load mini sparkline tucked cleanly under the ring
+        if len(self._history) >= 2:
+            sp = QRectF(tile.left() + 10, r.bottom() - 26, tile.width() - 20, 14)
+            vals = list(self._history)
+            pts = [QPointF(sp.left() + sp.width() * i / max(1, len(vals) - 1),
+                           sp.bottom() - sp.height() * max(0.05, min(1.0, v / 100.0))) for i, v in enumerate(vals)]
+            path = QPainterPath(pts[0])
+            for a, b in zip(pts, pts[1:]):
+                mx = (a.x() + b.x()) / 2
+                path.cubicTo(QPointF(mx, a.y()), QPointF(mx, b.y()), b)
+            fill = QPainterPath(path)
+            fill.lineTo(pts[-1].x(), sp.bottom())
+            fill.lineTo(pts[0].x(), sp.bottom())
+            fill.closeSubpath()
+            fg_grad = QLinearGradient(0, sp.top(), 0, sp.bottom())
+            fc1, fc2 = QColor(c2), QColor(c2)
+            fc1.setAlpha(72 if dark else 60)
+            fc2.setAlpha(4)
+            fg_grad.setColorAt(0.0, fc1)
+            fg_grad.setColorAt(1.0, fc2)
+            p.setPen(Qt.NoPen)
+            p.setBrush(fg_grad)
+            p.drawPath(fill)
+            sc = QColor(c2)
+            sc.setAlpha(190 if dark else 175)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(sc, 1.5, Qt.SolidLine, Qt.RoundCap))
+            p.drawPath(path)
+            p.setPen(Qt.NoPen)
+            glow_dot = QColor(c2)
+            glow_dot.setAlpha(95)
+            p.setBrush(glow_dot)
+            p.drawEllipse(pts[-1], 3.8, 3.8)
+            p.setBrush(c2)
+            p.drawEllipse(pts[-1], 2.0, 2.0)
 
     @staticmethod
-    def _bar(p, x, y, w, label, pct, color, fg, dim):
+    def _bar(p, x, y, w, label, value_text, pct, color, fg, dim, track):
         f = QFont("Segoe UI")
-        f.setPixelSize(12)
+        f.setPixelSize(11)
         p.setFont(f)
+        p.setPen(dim)
+        p.drawText(QRectF(x, y, w * 0.55, 15), Qt.AlignLeft | Qt.AlignVCenter, label)
+        vf = QFont("Bahnschrift SemiBold")
+        vf.setPixelSize(12)
+        p.setFont(vf)
         p.setPen(fg)
-        p.drawText(QRectF(x, y, w, 16), Qt.AlignLeft | Qt.AlignVCenter, label)
-        track = QColor(fg)
-        track.setAlpha(30)
-        bar = QRectF(x, y + 19, w, 6)
-        p.setPen(Qt.NoPen)
-        p.setBrush(track)
-        p.drawRoundedRect(bar, 3, 3)
-        p.setBrush(color)
-        p.drawRoundedRect(QRectF(bar.left(), bar.top(), max(6.0, bar.width() * min(100, pct) / 100), 6), 3, 3)
+        p.drawText(QRectF(x, y, w, 15), Qt.AlignRight | Qt.AlignVCenter, value_text)
+        kit.bar(p, QRectF(x, y + 18, w, 6.5), max(0.0, min(1.0, pct / 100.0)), color, track)

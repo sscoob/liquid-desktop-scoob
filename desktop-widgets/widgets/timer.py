@@ -34,6 +34,8 @@ class TimerWidget(DesktopWidget):
         self.cfg.setdefault("duration", 5 * 60)
         self.done_at = None
         self.buttons = {}
+        self._hover_btn = None
+        self.setMouseTracking(True)
         self.timer = QTimer(self, interval=100, timeout=self.on_tick)
         self.timer.start()
 
@@ -114,6 +116,24 @@ class TimerWidget(DesktopWidget):
                 return True
         return False
 
+    def mouseMoveEvent(self, event):
+        super().mouseMoveEvent(event)
+        if self._drag is not None:
+            return
+        pos = event.position() / self.scale()
+        hit = next((name for name, rect in self.buttons.items() if rect.contains(pos)), None)
+        if hit != self._hover_btn:
+            self._hover_btn = hit
+            self.setCursor(Qt.PointingHandCursor if hit is not None else Qt.ArrowCursor)
+            self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if self._hover_btn is not None:
+            self._hover_btn = None
+            self.unsetCursor()
+            self.update()
+
     def wheelEvent(self, event):
         self.add(1 if event.angleDelta().y() > 0 else -1)
 
@@ -158,7 +178,8 @@ class TimerWidget(DesktopWidget):
             return None
         left = self.remaining()
         total = self.cfg["duration"] if not self.running() else max(self.cfg["duration"], left)
-        return (mmss(left), self.running(), "left" in self.cfg, int(1440 * left / total) if total else 0)
+        return (mmss(left), self.running(), "left" in self.cfg, int(1440 * left / total) if total else 0,
+                self._hover_btn)
 
     def paintEvent(self, event):
         super().paintEvent(event)  # стекло
@@ -180,18 +201,22 @@ class TimerWidget(DesktopWidget):
 
         track = QColor(fg)
         track.setAlpha(28)
-        p.setPen(QPen(track, 11, Qt.SolidLine, Qt.RoundCap))
-        p.drawEllipse(c, R, R)
-        if self.done_at:  # конец — кольцо мигает красным
+        # Subtle inner dial ticks inside the ring
+        for i in range(24):
+            ang = -math.pi / 2 + 2 * math.pi * i / 24
+            tc = QColor(fg)
+            tc.setAlpha((46 if i % 6 == 0 else 24) if dark else (52 if i % 6 == 0 else 28))
+            p.setPen(QPen(tc, 1.3 if i % 6 == 0 else 0.9, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(c.x() + math.cos(ang) * (R - 8.5), c.y() + math.sin(ang) * (R - 8.5)),
+                       QPointF(c.x() + math.cos(ang) * (R - 12.0), c.y() + math.sin(ang) * (R - 12.0)))
+
+        if self.done_at:  # конец — кольцо мигает красным со свечением
             pulse = 0.5 + 0.5 * math.sin((time.monotonic() - self.done_at) * 8)
             red = QColor(RED)
             red.setAlpha(int(110 + 145 * pulse))
-            p.setPen(QPen(red, 11, Qt.SolidLine, Qt.RoundCap))
-            p.drawEllipse(c, R, R)
-        elif frac > 0:
-            grad = kit.ring_brush(c, CYAN, BLUE, frac)
-            p.setPen(QPen(grad, 11, Qt.SolidLine, Qt.RoundCap))
-            p.drawArc(QRectF(c.x() - R, c.y() - R, 2 * R, 2 * R), 90 * 16, int(-frac * 360 * 16))
+            kit.ring(p, c, R, 1.0, red, track, width=10.5)
+        else:
+            kit.ring(p, c, R, frac, BLUE, track, width=10.5, color2=CYAN)
 
         big = QFont("Bahnschrift SemiBold")
         big.setPixelSize(int(R * 0.5))
@@ -211,16 +236,14 @@ class TimerWidget(DesktopWidget):
         p.drawText(QRectF(c.x() - R, c.y() + R * 0.22, 2 * R, 18), Qt.AlignCenter,
                    QFontMetricsF(small).elidedText(state, Qt.ElideRight, inner))
 
-        # кнопки: сброс, старт/пауза, +1 мин
+        # кнопки: сброс, старт/пауза, +1 мин (стеклянные кнопки с объёмной кромкой и подсветкой)
         y = r.bottom() - 26
         self.buttons = {}
         for name, dx in (("reset", -48), ("play", 0), ("plus", 48)):
             rad = 19 if name == "play" else 16
             rect = QRectF(c.x() + dx - rad, y - rad, 2 * rad, 2 * rad)
             self.buttons[name] = rect
-            p.setPen(QPen(QColor(255, 255, 255, 70 if dark else 170), 1))
-            p.setBrush(BLUE if name == "play" else QColor(255, 255, 255, 30 if dark else 140))
-            p.drawEllipse(rect)
+            kit.bead(p, rect, dark, BLUE if name == "play" else None, hover=(self._hover_btn == name))
             self._glyph(p, name, rect.center(), QColor("white") if name == "play" else fg)
 
     def _glyph(self, p, name, c, color):

@@ -436,6 +436,7 @@
   "Текст того, что играет в Spotify": "Letra de lo que suena en Spotify",
   "Тема": "Tema",
   "Тема всех виджетов разом.\nАвто — каждый виджет сам по цвету обоев под ним: над светлым — светлое стекло и тёмный текст,\nнад тёмным — тёмное стекло и белый текст.\nТёмная / Светлая — у всех одинаково. Одному виджету — в его меню (правый клик → Стекло).": "Tema de todos los widgets a la vez.\nAuto — cada widget según el fondo que tiene debajo: sobre claro — cristal claro y texto oscuro,\nsobre oscuro — cristal oscuro y texto blanco.\nOscuro / Claro — igual para todos. Para un solo widget — en su menú (clic derecho → Cristal).",
+  "Температура": "Temperatura",
   "Температура {:.0f}°": "Temperatura {:.0f}°",
   "Температура —": "Temperatura —",
   "Токио": "Tokio",
@@ -1227,5 +1228,15 @@
   "Нет активности за период": "Sin actividad en este periodo",
   "Запусти Hoversage или нажми ↻ для синхронизации.": "Abre Hoversage o pulsa ↻ para sincronizar.",
   "Обновляю…": "Sincronizando…",
-  "Синхр. {}": "Sincr. {}"
+  "Синхр. {}": "Sincr. {}",
+  "Обсидиан": "Obsidiana",
+  "глубокий чёрный, титановая кромка": "negro profundo, borde de titanio",
+  "Призма": "Prisma",
+  "хроматический перелив грани": "borde cromático iridiscente",
+  "Аврора": "Aurora",
+  "северное сияние, мягкий ореол": "aurora boreal, halo suave",
+  "до заката {} ч {} мин": "{} h {} m para el ocaso",
+  "до заката {} мин": "{} m para el ocaso",
+  "до восхода {} ч {} мин": "{} h {} m para el alba",
+  "до восхода {} мин": "{} m para el alba"
 }

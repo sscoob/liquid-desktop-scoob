@@ -49,6 +49,15 @@ _rust = _load_rust()
 SKINS = {
     "liquid": dict(name="Liquid", sub=tr("прозрачное, чёткое"), tint=None, blur=None, haze=None, rim=None, glow=None,
                    accent="#2f6bff", accent2="#36c6ff", dark=None),
+    "obsidian": dict(name=tr("Обсидиан"), sub=tr("глубокий чёрный, титановая кромка"), tint=("#07080c", 0.72),
+                     blur=5, haze=18, rim=("grad", "#eef2f8", "#687082", 0.78, 1.15), glow=None,
+                     accent="#10e88a", accent2="#5ef5b6", dark=True),
+    "prism": dict(name=tr("Призма"), sub=tr("хроматический перелив грани"), tint=("#0e1322", 0.24),
+                  blur=5, haze=-25, rim=("prism", 1.0, 1.65), glow=None,
+                  accent="#56c8ff", accent2="#c084fc", dark=None),
+    "aurora": dict(name=tr("Аврора"), sub=tr("северное сияние, мягкий ореол"), tint=("grad", "#0c2d3e", "#1d1240", 0.48),
+                   blur=5, haze=8, rim=("grad", "#3ef5b8", "#7c8cff", 0.88, 1.35),
+                   glow=("grad", "#2ce6a8", "#6b7cff"), accent="#2ce6a8", accent2="#7c8cff", dark=True),
     "night": dict(name=tr("Ночь"), sub=tr("плотное, холодное"), tint=("#0b1020", 0.55), blur=6, haze=30,
                   rim=("#9ab8ff", 0.55, 1.0), glow=None, accent="#5fa8ff", accent2="#9fd0ff", dark=True),
     # неоновая трубка: тонкая яркая кромка и мягкий размытый ореол (не кольца), стекло тёмное, но не чёрное
@@ -88,7 +97,8 @@ SKINS = {
     "custom": dict(name=tr("Кастомная"), sub=tr("свои цвета и свечение"), tint=("custom",), blur=None, haze=None,
                    rim=("custom",), glow=None, accent="custom", accent2="custom", dark=True),
 }
-ORDER = ["liquid", "acrylic", "xmas", "frost", "night", "neon", "sunset", "sakura", "forest", "minimal", "auto", "custom"]
+ORDER = ["liquid", "obsidian", "prism", "aurora", "acrylic", "xmas", "frost", "night", "neon", "sunset", "sakura",
+         "forest", "minimal", "auto", "custom"]
 
 # Своя тема. Цвет — "#RRGGBBAA" (как в CSS). Градиент: вид (linear/radial), угол (как в CSS: 0 — снизу вверх,
 # 90 — слева направо) и точки [цвет, место 0..100].
@@ -424,12 +434,28 @@ def _rim_spec(skin):
     r = skin["rim"]
     if not r:
         return None
+    if r[0] == "prism":
+        return QColor("#74e8ff"), QColor("#d896ff"), r[1], r[2]
     if r[0] == "grad":
         return QColor(r[1]), QColor(r[2]), r[3], r[4]
     if r[0] == "top":
         return QColor(r[1]), QColor(r[1]), r[2], r[3]
     c = QColor(ACCENT).lighter(130) if r[0] == "auto" else QColor(r[0])
     return c, c, r[1], r[2]
+
+
+def prism_gradient(rect, dark, strength=1.0):
+    """Иридисцентная хроматическая кромка (тема «Призма»): голубой → фиолет → розовый → золото → мята."""
+    from PySide6.QtGui import QLinearGradient
+    g = QLinearGradient(rect.topLeft(), rect.bottomRight())
+    a = (0.92 if dark else 0.96) * strength
+    stops = ((0.0, "#5ee7ff", 245), (0.22, "#b388ff", 235), (0.46, "#ff75c3", 225),
+             (0.72, "#ffd26f", 220), (0.88, "#4cf5c8", 230), (1.0, "#5ee7ff", 245))
+    for at, hx, base in stops:
+        c = QColor(hx)
+        c.setAlpha(min(255, int(base * a)))
+        g.setColorAt(at, c)
+    return g
 
 
 def _mix(a, b):
@@ -442,6 +468,9 @@ def rim_pen(rect, dark):
     if _current == "custom":
         return qt_gradient(_custom["rim"], rect, 0.75 if dark else 1.0), (1.4 if _custom["glow"] else 1.1)
     spec = _rim_spec(current())
+    if current()["rim"] and current()["rim"][0] == "prism":
+        _, _, strength, width = spec
+        return prism_gradient(rect, dark, strength), width
     if current()["rim"] and current()["rim"][0] == "top":
         # свет сверху, как на телефоне: яркий верх, к середине тает, низ и бока почти не видны
         c, _, strength, width = spec
@@ -504,22 +533,89 @@ def bevel(p, path, rect, dark, scale=1.0, cache=True):
 
 
 def _bevel_draw(p, path, rect, dark, scale):
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QRectF, Qt
     from PySide6.QtGui import QLinearGradient, QPen
     p.save()
     p.setClipPath(path)
     p.setBrush(Qt.NoBrush)
-    k = 0.6 if dark else 1.0
+    k = 0.65 if dark else 1.0
+    # Subtle top-edge optical meniscus sheen for curved glass depth.
+    sheen_h = max(8.0, min(rect.height() * 0.28, 44.0 * max(0.55, scale)))
+    sheen = QLinearGradient(rect.left(), rect.top(), rect.left(), rect.top() + sheen_h)
+    sheen.setColorAt(0.0, QColor(255, 255, 255, int((24 if dark else 54) * min(1.0, scale))))
+    sheen.setColorAt(0.42, QColor(255, 255, 255, int((8 if dark else 18) * min(1.0, scale))))
+    sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+    p.fillRect(QRectF(rect.left(), rect.top(), rect.width(), sheen_h), sheen)
+    if dark and rect.height() >= 28:
+        # Subtle inner bottom shade gives dark crystal cards physical thickness.
+        foot_h = max(6.0, min(rect.height() * 0.16, 22.0 * max(0.55, scale)))
+        foot = QLinearGradient(rect.left(), rect.bottom() - foot_h, rect.left(), rect.bottom())
+        foot.setColorAt(0.0, QColor(0, 0, 0, 0))
+        foot.setColorAt(1.0, QColor(0, 0, 0, int(34 * min(1.0, scale))))
+        p.fillRect(QRectF(rect.left(), rect.bottom() - foot_h, rect.width(), foot_h), foot)
     # ширина обводки (наполовину внутри формы) и прибавка яркости: у края всё складывается — ярко,
     # дальше внутрь остаются только широкие слабые обводки — свет гаснет
-    for width, a in ((17, 6), (13, 7), (9.5, 13), (6.5, 22), (3.8, 38), (1.8, 64)):
+    for width, a in ((17, 6), (13, 7), (9.5, 13), (6.5, 22), (3.8, 38), (1.8, 68)):
         g = QLinearGradient(rect.topLeft(), rect.bottomRight())
         g.setColorAt(0, QColor(255, 255, 255, int(a * k)))
         g.setColorAt(0.4, QColor(255, 255, 255, int(a * k * 0.2)))
         g.setColorAt(0.6, QColor(255, 255, 255, int(a * k * 0.2)))
-        g.setColorAt(1, QColor(255, 255, 255, int(a * k * 0.75)))
+        g.setColorAt(1, QColor(255, 255, 255, int(a * k * 0.78)))
         p.setPen(QPen(g, width * scale))
         p.drawPath(path)
+    p.restore()
+
+
+_GRAIN_PIX = None
+
+
+def grain_pixmap():
+    """Cached 128x128 frosted optical micro-grain tile (deterministic, zero per-frame cost)."""
+    global _GRAIN_PIX
+    if _GRAIN_PIX is None:
+        from PySide6.QtGui import QImage, QPixmap
+        rng = np.random.default_rng(42)
+        n = 128
+        noise = rng.integers(0, 256, (n, n), dtype=np.uint8)
+        rgba = np.empty((n, n, 4), np.uint8)
+        bright = noise >= 128
+        rgba[..., 0] = np.where(bright, 255, 0)
+        rgba[..., 1] = rgba[..., 0]
+        rgba[..., 2] = rgba[..., 0]
+        rgba[..., 3] = np.where(bright, ((noise - 128) * 14) // 128, ((127 - noise) * 12) // 128).astype(np.uint8)
+        img = QImage(rgba.data, n, n, n * 4, QImage.Format_RGBA8888).convertToFormat(QImage.Format_ARGB32_Premultiplied)
+        _GRAIN_PIX = QPixmap.fromImage(img.copy())
+    return _GRAIN_PIX
+
+
+def specular_rim(p, path, rect, pos, intensity, dark, radius=200.0):
+    """Cursor-reactive specular glint along a glass border path."""
+    if intensity <= 0.01:
+        return
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QPen, QRadialGradient
+    p.save()
+    p.setClipPath(path)
+    inner = QRadialGradient(pos, radius * 0.85)
+    c_in = QColor(255, 255, 255, int((52 if dark else 95) * intensity))
+    inner.setColorAt(0.0, c_in)
+    inner.setColorAt(0.45, QColor(255, 255, 255, int((18 if dark else 34) * intensity)))
+    inner.setColorAt(1.0, QColor(255, 255, 255, 0))
+    p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(inner, 5.5))
+    p.drawPath(path)
+    p.restore()
+    p.save()
+    p.setBrush(Qt.NoBrush)
+    edge = QRadialGradient(pos, radius)
+    hi = QColor(255, 255, 255, int((195 if dark else 245) * intensity))
+    mid = QColor(ACCENT2 if dark else QColor(255, 255, 255))
+    mid.setAlpha(int((75 if dark else 90) * intensity))
+    edge.setColorAt(0.0, hi)
+    edge.setColorAt(0.42, mid)
+    edge.setColorAt(1.0, QColor(255, 255, 255, 0))
+    p.setPen(QPen(edge, 1.5))
+    p.drawPath(path)
     p.restore()
 
 
@@ -771,6 +867,8 @@ def preview(skin_id):
     r = s["rim"]
     if not r or r[0] == "auto":
         rim = (QColor(255, 255, 255), QColor(255, 255, 255))
+    elif r[0] == "prism":
+        rim = (QColor("#7ce8ff"), QColor("#d896ff"))
     elif r[0] == "grad":
         rim = (QColor(r[1]), QColor(r[2]))
     elif r[0] == "top":  # свет сверху: снизу кромки почти нет (карточка темы берёт прозрачность отсюда)

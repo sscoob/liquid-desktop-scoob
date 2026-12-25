@@ -9,7 +9,7 @@ import threading
 import time
 
 from PySide6.QtCore import QEasingCurve, QPointF, QRectF, Qt, QTimer, QVariantAnimation, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen
 
 import applog
 from core import DesktopWidget, activity, config, grid
@@ -513,6 +513,10 @@ class HoversageWidget(DesktopWidget):
         self._exe_sig = None
         self._hs_version = ""
         self._refreshing = False
+        self._spin_angle = 0.0
+        self._spin_timer = QTimer(self, interval=33, timeout=self._spin_step)
+        self._hovered = None
+        self.setMouseTracking(True)
         self._scroll = 0.0
         self._max_scroll = 0.0
         self._wheel = QVariantAnimation(self)
@@ -656,6 +660,8 @@ class HoversageWidget(DesktopWidget):
             self._load_files(force=True)
             return
         self._refreshing = True
+        self._spin_angle = 0.0
+        self._spin_timer.start()
         self.update()
 
         def work(path=exe):
@@ -679,6 +685,8 @@ class HoversageWidget(DesktopWidget):
 
     def _on_refresh_done(self, payload):
         self._refreshing = False
+        self._spin_timer.stop()
+        self._spin_angle = 0.0
         self._load_files()
         if isinstance(payload, dict) and isinstance(payload.get("providers"), list):
             _, incoming = normalize_snapshots(payload)
@@ -787,11 +795,60 @@ class HoversageWidget(DesktopWidget):
                 return True
         return False
 
+    def _spin_step(self):
+        if not self._refreshing or not self.isVisible():
+            self._spin_timer.stop()
+            return
+        self._spin_angle = (self._spin_angle + 12.0) % 360.0
+        self.update()
+
+    def _hit_target(self, pos):
+        if self._hit_refresh is not None and self._hit_refresh.contains(pos):
+            return "refresh"
+        if self._hit_open is not None and self._hit_open.contains(pos):
+            return "open"
+        for p_key, rect in self._hit_periods.items():
+            if rect.contains(pos):
+                return ("period", p_key)
+        if self._hit_sort is not None and self._hit_sort.contains(pos):
+            return "sort"
+        if self._hit_compact is not None and self._hit_compact.contains(pos):
+            return "compact"
+        if self._hit_mode is not None and self._hit_mode.contains(pos):
+            return "mode"
+        for key, rect in self._hit_cards:
+            if rect.contains(pos):
+                return ("card", key)
+        return None
+
+    def mouseMoveEvent(self, event):
+        super().mouseMoveEvent(event)
+        if self._drag is not None:
+            return
+        hit = self._hit_target(event.position() / self.scale())
+        if hit != self._hovered:
+            self._hovered = hit
+            self.setCursor(Qt.PointingHandCursor if hit is not None else Qt.ArrowCursor)
+            self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if self._hovered is not None:
+            self._hovered = None
+            self.unsetCursor()
+            self.update()
+
+    def closeEvent(self, event):
+        self._spin_timer.stop()
+        super().closeEvent(event)
+
     def paintEvent(self, event):
         super().paintEvent(event)
         # Draw text on physical pixel boundaries even during smooth scroll.
         density = self.scale() * self.devicePixelRatioF()
-        key = (int(time.time() // 5), round(self._scroll * density), self._refreshing, self._hs_version)
+        spin_step = int(self._spin_angle // 12) if self._refreshing else 0
+        key = (int(time.time() // 5), round(self._scroll * density), self._refreshing, spin_step,
+               self._hs_version, self._hovered)
         self.paint_layer(key, self._content)
 
     def _card_height(self, prov):
@@ -821,18 +878,55 @@ class HoversageWidget(DesktopWidget):
             x = rect.left() + i * (bw + gap)
             y = rect.bottom() - bh
             p.setPen(Qt.NoPen)
-            c = QColor(accent) if i == n - 1 and val > 0 else QColor(muted)
-            if i != n - 1:
+            if i == n - 1 and val > 0:
+                halo = QColor(accent)
+                halo.setAlpha(60)
+                p.setBrush(halo)
+                p.drawRoundedRect(QRectF(x - 1.2, y - 1.2, bw + 2.4, bh + 2.4), 2.0, 2.0)
+                c = QColor(accent)
+            else:
+                c = QColor(muted)
                 c.setAlpha(155 if val > 0 else 75)
             p.setBrush(c)
             p.drawRoundedRect(QRectF(x, y, bw, bh), 1.2, 1.2)
 
-    def _draw_footer_btn(self, p, rect, label, active, pal):
-        p.setPen(QPen(pal["accent"] if active else pal["border"], 1.0))
-        p.setBrush(pal["accent_bg"] if active else pal["btn_bg"])
+    def _draw_footer_btn(self, p, rect, label, active, pal, hovered=False):
+        if active:
+            pen_c = pal["accent"]
+            bg_c = QColor(pal["accent_bg"])
+            if hovered:
+                bg_c.setAlpha(min(255, bg_c.alpha() + 26))
+        else:
+            pen_c = QColor(pal["secondary"]) if hovered else pal["border"]
+            if hovered:
+                pen_c.setAlpha(100)
+            bg_c = QColor(pal["btn_bg"])
+            if hovered:
+                bg_c.setAlpha(min(255, bg_c.alpha() + (26 if pal["dark"] else 55)))
+        p.setPen(QPen(pen_c, 1.0))
+        p.setBrush(bg_c)
         p.drawRoundedRect(rect, 7, 7)
-        _draw_text(p, rect, label, pal["accent_text"] if active else pal["secondary"],
+        _draw_text(p, rect, label, pal["accent_text"] if active else (pal["text"] if hovered else pal["secondary"]),
                    11, "Segoe UI Semibold", False, Qt.AlignCenter)
+
+    @staticmethod
+    def _draw_subcard(p, rect, pal, alert=False, hovered=False):
+        border = QColor(pal["danger"]) if alert else QColor(pal["border"])
+        if alert:
+            border.setAlpha(82 if pal["dark"] else 105)
+        elif hovered:
+            border = QColor(pal["secondary"])
+            border.setAlpha(72 if pal["dark"] else 88)
+        bg = QColor(pal["card"])
+        if hovered:
+            bg.setAlpha(min(255, bg.alpha() + (22 if pal["dark"] else 28)))
+        p.setPen(QPen(border, 1.0))
+        p.setBrush(bg)
+        p.drawRoundedRect(rect, 10, 10)
+        # Subtle etched-glass inner top highlight line
+        sheen = QColor(255, 255, 255, (30 if hovered else 20) if pal["dark"] else (120 if hovered else 90))
+        p.setPen(QPen(sheen, 1.0))
+        p.drawLine(QPointF(rect.left() + 10.0, rect.top() + 1.0), QPointF(rect.right() - 10.0, rect.top() + 1.0))
 
     def _content(self, p):
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
@@ -883,16 +977,29 @@ class HoversageWidget(DesktopWidget):
         self._hit_open = open_rect
         self._hit_refresh = ref_rect
 
-        # Refresh arrow icon (outline, matching Hoversage)
+        for tag, btn_r in (("refresh", ref_rect), ("open", open_rect)):
+            if self._hovered == tag:
+                p.setPen(Qt.NoPen)
+                p.setBrush(pal["pill_bg"])
+                p.drawRoundedRect(btn_r.adjusted(-2.0, -2.0, 2.0, 2.0), 7.0, 7.0)
+
+        # Refresh arrow icon (outline, spins smoothly while refreshing)
         rc = ref_rect.center()
-        p.setPen(QPen(pal["accent"] if self._refreshing else pal["secondary"], 1.6, Qt.SolidLine, Qt.RoundCap))
+        p.save()
+        p.translate(rc)
+        if self._refreshing:
+            p.rotate(self._spin_angle)
+        ref_col = pal["accent"] if self._refreshing else (pal["text"] if self._hovered == "refresh" else pal["secondary"])
+        p.setPen(QPen(ref_col, 1.6, Qt.SolidLine, Qt.RoundCap))
         p.setBrush(Qt.NoBrush)
-        p.drawArc(QRectF(rc.x() - 6.0, rc.y() - 6.0, 12.0, 12.0), 45 * 16, 285 * 16)
-        p.drawPolyline([QPointF(rc.x() + 1.5, rc.y() - 8.2), QPointF(rc.x() + 5.2, rc.y() - 5.2), QPointF(rc.x() + 1.8, rc.y() - 2.6)])
+        p.drawArc(QRectF(-6.0, -6.0, 12.0, 12.0), 45 * 16, 285 * 16)
+        p.drawPolyline([QPointF(1.5, -8.2), QPointF(5.2, -5.2), QPointF(1.8, -2.6)])
+        p.restore()
 
         # Open external app icon (square + diagonal arrow)
         oc = open_rect.center()
-        p.setPen(QPen(pal["secondary"], 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        open_col = pal["text"] if self._hovered == "open" else pal["secondary"]
+        p.setPen(QPen(open_col, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         p.setBrush(Qt.NoBrush)
         p.drawRoundedRect(QRectF(oc.x() - 5.5, oc.y() - 4.5, 9.5, 9.5), 2.0, 2.0)
         p.drawLine(QPointF(oc.x() - 0.5, oc.y() + 0.5), QPointF(oc.x() + 5.5, oc.y() - 5.5))
@@ -944,9 +1051,7 @@ class HoversageWidget(DesktopWidget):
         if show_summary:
             srect = QRectF(x, cy, cw_card, summary_h)
             if srect.bottom() >= viewport.top() and srect.top() <= viewport.bottom():
-                p.setPen(QPen(pal["border"], 1.0))
-                p.setBrush(pal["card"])
-                p.drawRoundedRect(srect, 10, 10)
+                self._draw_subcard(p, srect, pal)
 
                 sx, sw = srect.left() + 14.0, srect.width() - 28.0
                 _draw_text(p, QRectF(sx, srect.top() + 10.0, 120, 14), "TOTAL TOKENS", pal["muted"], 10, "Segoe UI Semibold")
@@ -962,11 +1067,17 @@ class HoversageWidget(DesktopWidget):
                 for p_key, p_lbl, pw in (("today", "Today", 46.0), ("7d", "7d", 32.0), ("30d", "30d", 36.0)):
                     prect = QRectF(px, seg_box.top() + 2.0, pw, seg_box.height() - 4.0)
                     active = cur_p == p_key
+                    hov = self._hovered == ("period", p_key)
                     if active:
                         p.setPen(QPen(pal["accent"], 1.2))
                         p.setBrush(pal["accent_bg"])
                         p.drawRoundedRect(prect, 6, 6)
-                    _draw_text(p, prect, p_lbl, pal["accent_text"] if active else pal["muted"],
+                    elif hov:
+                        p.setPen(Qt.NoPen)
+                        p.setBrush(pal["btn_bg"])
+                        p.drawRoundedRect(prect, 6, 6)
+                    _draw_text(p, prect, p_lbl,
+                               pal["accent_text"] if active else (pal["text"] if hov else pal["muted"]),
                                11, "Segoe UI Semibold", False, Qt.AlignCenter)
                     if viewport.intersects(prect):
                         self._hit_periods[p_key] = viewport.intersected(prect)
@@ -1032,9 +1143,9 @@ class HoversageWidget(DesktopWidget):
                 ch = self._card_height(prov)
                 crect = QRectF(x, cy, cw_card, ch)
                 if crect.bottom() >= viewport.top() and crect.top() <= viewport.bottom():
-                    p.setPen(QPen(pal["border"], 1.0))
-                    p.setBrush(pal["card"])
-                    p.drawRoundedRect(crect, 10, 10)
+                    is_alert = prov["status"] == "rate_limited" or any(b["used_percent"] >= 95.0 for b in prov["bars"])
+                    is_hov = self._hovered == ("card", prov["key"])
+                    self._draw_subcard(p, crect, pal, alert=is_alert, hovered=is_hov)
 
                     px0, pw = crect.left() + 14.0, crect.width() - 28.0
                     py = crect.top() + 10.0
@@ -1117,7 +1228,7 @@ class HoversageWidget(DesktopWidget):
                                 _draw_text(p, QRectF(px0 + pw - val_w, by, val_w, 16), right_txt, val_c,
                                            12, "Consolas", bold=True, align=Qt.AlignRight | Qt.AlignVCenter, elide=True)
 
-                                # 7px bar with subtle 25%/50%/75% segment notches + pace tick
+                                # 7px luminous gradient bar with subtle 25%/50%/75% segment notches + pace tick
                                 bar_rect = QRectF(px0, by + 20.0, pw, 7.0)
                                 p.setPen(Qt.NoPen)
                                 p.setBrush(pal["track"])
@@ -1125,8 +1236,17 @@ class HoversageWidget(DesktopWidget):
                                 frac = shown / 100.0
                                 if frac > 0:
                                     fw = max(7.0, bar_rect.width() * min(1.0, frac))
-                                    p.setBrush(bc)
-                                    p.drawRoundedRect(QRectF(bar_rect.left(), bar_rect.top(), fw, bar_rect.height()), 3.5, 3.5)
+                                    fill_r = QRectF(bar_rect.left(), bar_rect.top(), fw, bar_rect.height())
+                                    grad = QLinearGradient(fill_r.topLeft(), fill_r.topRight())
+                                    grad.setColorAt(0.0, bc.darker(110))
+                                    grad.setColorAt(0.75, bc)
+                                    grad.setColorAt(1.0, bc.lighter(120))
+                                    p.setBrush(grad)
+                                    p.drawRoundedRect(fill_r, 3.5, 3.5)
+                                    if fw > 12.0:
+                                        p.setBrush(QColor(255, 255, 255, 55))
+                                        p.drawRoundedRect(QRectF(fill_r.left() + 2.5, fill_r.top() + 0.7,
+                                                                 fw - 5.0, 2.2), 1.1, 1.1)
                                     # Subtle segment divider ticks at 25/50/75%
                                     p.setPen(QPen(QColor(0, 0, 0, 55 if pal["dark"] else 35), 1.0))
                                     for q in (0.25, 0.5, 0.75):
@@ -1139,6 +1259,9 @@ class HoversageWidget(DesktopWidget):
                                     tx = bar_rect.left() + bar_rect.width() * pace
                                     p.setPen(QPen(pal["secondary"], 1.5))
                                     p.drawLine(QPointF(tx, bar_rect.top() - 3.0), QPointF(tx, bar_rect.bottom() + 3.0))
+                                    p.setPen(Qt.NoPen)
+                                    p.setBrush(pal["text"])
+                                    p.drawEllipse(QPointF(tx, bar_rect.top() - 3.0), 1.5, 1.5)
                                 by += 35.0
                         elif prov["note"]:
                             _draw_text(p, QRectF(px0, by, pw, 18), prov["note"], pal["muted"], 11, elide=True)
@@ -1155,6 +1278,22 @@ class HoversageWidget(DesktopWidget):
                             self._draw_sparkline(p, QRectF(crect.right() - 14.0 - 44.0, by + 3.0, 44.0, 13.0),
                                                  prov.get("spark") or [], pal["accent"], pal["muted"])
                 cy += ch + card_gap
+
+        # Soft scroll-edge dissolve when content overflows viewport
+        fade_h = 18.0
+        if self._max_scroll > 0.5:
+            p.setCompositionMode(QPainter.CompositionMode_DestinationOut)
+            if self._scroll > 1.0:
+                fg_top = QLinearGradient(0, viewport.top(), 0, viewport.top() + fade_h)
+                fg_top.setColorAt(0.0, QColor(0, 0, 0, 235))
+                fg_top.setColorAt(1.0, QColor(0, 0, 0, 0))
+                p.fillRect(QRectF(viewport.left() - 1, viewport.top(), viewport.width() + 2, fade_h), fg_top)
+            if self._scroll < self._max_scroll - 1.0:
+                fg_bot = QLinearGradient(0, viewport.bottom() - fade_h, 0, viewport.bottom())
+                fg_bot.setColorAt(0.0, QColor(0, 0, 0, 0))
+                fg_bot.setColorAt(1.0, QColor(0, 0, 0, 235))
+                p.fillRect(QRectF(viewport.left() - 1, viewport.bottom() - fade_h, viewport.width() + 2, fade_h), fg_bot)
+            p.setCompositionMode(QPainter.CompositionMode_SourceOver)
 
         p.restore()
 
@@ -1186,7 +1325,10 @@ class HoversageWidget(DesktopWidget):
         self._hit_sort = sort_rect
 
         sort_lbl = {"default": "Sort", "usage": "Hot", "name": "A-Z"}.get(view.get("sort_order") or "default", "Sort")
-        self._draw_footer_btn(p, sort_rect, sort_lbl, (view.get("sort_order") or "default") != "default", pal)
+        self._draw_footer_btn(p, sort_rect, sort_lbl, (view.get("sort_order") or "default") != "default", pal,
+                              hovered=self._hovered == "sort")
         is_cmp = bool(self.cfg.get("compact", False))
-        self._draw_footer_btn(p, cmp_rect, "Slim" if is_cmp else "Full", is_cmp, pal)
-        self._draw_footer_btn(p, mode_rect, "% Left" if show_rem else "% Used", False, pal)
+        self._draw_footer_btn(p, cmp_rect, "Slim" if is_cmp else "Full", is_cmp, pal,
+                              hovered=self._hovered == "compact")
+        self._draw_footer_btn(p, mode_rect, "% Left" if show_rem else "% Used", False, pal,
+                              hovered=self._hovered == "mode")

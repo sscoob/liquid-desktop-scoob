@@ -5,10 +5,12 @@ import random
 from datetime import date, datetime
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
 from PySide6.QtWidgets import QInputDialog, QMessageBox
 
+import skins
 from core import DesktopWidget, config, grid
+from widgets import kit
 
 MONTHS = [tr("января"), tr("февраля"), tr("марта"), tr("апреля"), tr("мая"), tr("июня"),
           tr("июля"), tr("августа"), tr("сентября"), tr("октября"), tr("ноября"), tr("декабря")]
@@ -92,16 +94,22 @@ class CountdownWidget(DesktopWidget):
         left = (target - now.date()).days
         hours = max(0, int((datetime.combine(target, datetime.min.time()) - now).total_seconds() // 3600))
 
-        # плитка слева: крупное число дней
+        # плитка слева: крупное число дней с объёмным стеклом и бликом
         tile = QRectF(r.left() + 14, r.top() + 14, r.height() - 28, r.height() - 28)
+        tpath = QPainterPath()
+        tpath.addRoundedRect(tile, 22, 22)
         g = QLinearGradient(tile.topLeft(), tile.bottomRight())
         g.setColorAt(0, c1)
         g.setColorAt(1, c2)
         p.setPen(Qt.NoPen)
         p.setBrush(g)
-        p.drawRoundedRect(tile, 22, 22)
+        p.drawPath(tpath)
         if new_year:
             self._snow(p, tile)
+        skins.bevel(p, tpath, tile, True, 0.55)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 78), 1.0))
+        p.drawRoundedRect(tile.adjusted(0.5, 0.5, -0.5, -0.5), 21.5, 21.5)
         big = QFont("Bahnschrift SemiBold")
         big.setPixelSize(int(tile.height() * (0.44 if left < 1000 else 0.32)))
         p.setFont(big)
@@ -121,24 +129,11 @@ class CountdownWidget(DesktopWidget):
                        QFontMetricsF(head).elidedText(name, Qt.ElideRight, tile.width() - 24))
             return
 
-        # справа: чип, название, дата, прогресс, счётчики
+        # справа: чип, название, дата, прогресс, стеклянные счётчики
         x = tile.right() + 16
         w = r.right() - 16 - x
         chip = tr("сегодня!") if left == 0 else tr("прошло") if left < 0 else tr("осталось")
-        cf = QFont("Segoe UI Semibold")
-        cf.setPixelSize(11)
-        cw = QFontMetricsF(cf).horizontalAdvance(chip) + 24
-        pill = QRectF(r.right() - 16 - cw, r.top() + 15, cw, 20)
-        bg = QColor(accent)
-        bg.setAlpha(55 if dark else 70)
-        p.setPen(Qt.NoPen)
-        p.setBrush(bg)
-        p.drawRoundedRect(pill, 10, 10)
-        p.setBrush(accent)
-        p.drawEllipse(QRectF(pill.left() + 8, pill.center().y() - 3.5, 7, 7))
-        p.setFont(cf)
-        p.setPen(accent.lighter(130) if dark else accent.darker(170))
-        p.drawText(pill.adjusted(19, 0, -6, 0), Qt.AlignVCenter | Qt.AlignLeft, chip)
+        cw = kit.chip(p, r, chip, accent, dark)
 
         title = QFont("Segoe UI Semibold")
         title.setPixelSize(16)
@@ -155,31 +150,55 @@ class CountdownWidget(DesktopWidget):
 
         total = max(1, (target - start).days)
         frac = min(1, max(0, (now.date() - start).days / total))
-        bar = QRectF(x, r.top() + 68, w, 6)
+        bar = QRectF(x, r.top() + 66, w, 6.5)
         track = QColor(fg)
-        track.setAlpha(35)
+        track.setAlpha(32)
         p.setPen(Qt.NoPen)
         p.setBrush(track)
-        p.drawRoundedRect(bar, 3, 3)
+        p.drawRoundedRect(bar, 3.25, 3.25)
+        fw = max(6.5, bar.width() * frac)
         fill = QLinearGradient(bar.topLeft(), bar.topRight())
         fill.setColorAt(0, c1)
         fill.setColorAt(1, accent if new_year else c2)
         p.setBrush(fill)
-        p.drawRoundedRect(QRectF(bar.left(), bar.top(), max(6, bar.width() * frac), bar.height()), 3, 3)
+        p.drawRoundedRect(QRectF(bar.left(), bar.top(), fw, bar.height()), 3.25, 3.25)
+        if fw > 10:
+            p.setBrush(QColor(255, 255, 255, 58))
+            p.drawRoundedRect(QRectF(bar.left() + 2, bar.top() + 0.8, fw - 4, 2.0), 1.0, 1.0)
+            tip = QPointF(bar.left() + fw - 3.25, bar.center().y())
+            tg = QRadialGradient(tip, 8.0)
+            tc = QColor(accent if new_year else c2)
+            tc.setAlpha(155)
+            tg.setColorAt(0.0, tc)
+            tg.setColorAt(1.0, QColor(tc.red(), tc.green(), tc.blue(), 0))
+            p.setBrush(tg)
+            p.drawEllipse(tip, 8.0, 8.0)
+        p.setFont(QFont("Segoe UI", 8))
         p.setPen(dim)
         p.drawText(QRectF(x, bar.bottom() + 4, w, 16), Qt.AlignLeft | Qt.AlignVCenter, tr("пройдено {:.0f}%").format(frac * 100))
 
         num = QFont("Bahnschrift SemiBold")
-        num.setPixelSize(18)
+        num.setPixelSize(16)
+        sub_f = QFont("Segoe UI")
+        sub_f.setPixelSize(10)
+        gap_p = 8.0
+        pw = (w - gap_p) / 2
+        py = r.bottom() - 48.0
+        pbg = QColor(255, 255, 255, 18 if dark else 110)
+        pedge = QColor(255, 255, 255, 30 if dark else 160)
         for i, (value, label) in enumerate(((max(left, 0) // 7, plural(left // 7, tr("неделя"), tr("недели"), tr("недель"))),
                                             (hours, plural(hours, tr("час"), tr("часа"), tr("часов"))))):
-            cx = x + i * w / 2
+            pr = QRectF(x + i * (pw + gap_p), py, pw, 36.0)
+            p.setPen(QPen(pedge, 1.0))
+            p.setBrush(pbg)
+            p.drawRoundedRect(pr, 9, 9)
             p.setFont(num)
             p.setPen(fg)
-            p.drawText(QRectF(cx, r.bottom() - 46, w / 2, 22), Qt.AlignLeft | Qt.AlignVCenter, f"{value:,}".replace(",", " "))
-            p.setFont(tiny)
+            p.drawText(QRectF(pr.left() + 9, pr.top() + 2, pr.width() - 18, 19), Qt.AlignLeft | Qt.AlignVCenter,
+                       f"{value:,}".replace(",", " "))
+            p.setFont(sub_f)
             p.setPen(dim)
-            p.drawText(QRectF(cx, r.bottom() - 26, w / 2, 14), Qt.AlignLeft | Qt.AlignVCenter, label)
+            p.drawText(QRectF(pr.left() + 9, pr.top() + 20, pr.width() - 18, 13), Qt.AlignLeft | Qt.AlignVCenter, label)
 
     @staticmethod
     def _snow(p, tile):

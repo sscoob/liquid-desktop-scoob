@@ -51,29 +51,37 @@ def chip(p, r, label, color, dark):
     w = QFontMetricsF(f).horizontalAdvance(label) + 24
     pill = QRectF(r.right() - 16 - w, r.top() + 15, w, 20)
     bg = QColor(color)
-    bg.setAlpha(55 if dark else 70)
-    p.setPen(Qt.NoPen)
+    bg.setAlpha(48 if dark else 58)
+    edge = QColor(color)
+    edge.setAlpha(95 if dark else 110)
+    p.setPen(QPen(edge, 1.0))
     p.setBrush(bg)
-    p.drawRoundedRect(pill, 10, 10)
+    p.drawRoundedRect(pill.adjusted(0.5, 0.5, -0.5, -0.5), 9.5, 9.5)
+    dc = QPointF(pill.left() + 11.5, pill.center().y())
+    halo = QColor(color)
+    halo.setAlpha(72 if dark else 58)
+    p.setPen(Qt.NoPen)
+    p.setBrush(halo)
+    p.drawEllipse(dc, 5.5, 5.5)
     p.setBrush(color)
-    p.drawEllipse(QRectF(pill.left() + 8, pill.center().y() - 3.5, 7, 7))
+    p.drawEllipse(dc, 3.2, 3.2)
     p.setFont(f)
-    p.setPen(QColor(color).lighter(130) if dark else QColor(color).darker(190))
+    p.setPen(QColor(color).lighter(138) if dark else QColor(color).darker(195))
     p.drawText(pill.adjusted(19, 0, -6, 0), Qt.AlignVCenter | Qt.AlignLeft, label)
     return w
 
 
-def button(p, rect, label, fg, dark, color=None, size=12, tint=None):
+def button(p, rect, label, fg, dark, color=None, size=12, tint=None, hover=False):
     """Кнопка-таблетка с обводкой, как у «Таймера»: с цветом — главная; tint — стеклянная с цветной подписью."""
-    p.setPen(QPen(QColor(255, 255, 255, 70 if dark else 170), 1))
+    p.setPen(QPen(QColor(255, 255, 255, (115 if hover else 70) if dark else (220 if hover else 170)), 1))
     if color is not None:
-        p.setBrush(color)
+        p.setBrush(QColor(color).lighter(110) if hover else color)
     elif tint is not None:
         bg = QColor(tint)
-        bg.setAlpha(55 if dark else 70)  # как плашка-чип
+        bg.setAlpha((82 if hover else 55) if dark else (98 if hover else 70))  # как плашка-чип
         p.setBrush(bg)
     else:
-        p.setBrush(QColor(255, 255, 255, 30 if dark else 140))
+        p.setBrush(QColor(255, 255, 255, (52 if hover else 30) if dark else (180 if hover else 140)))
     rad = min(rect.height(), rect.width()) / 2
     p.drawRoundedRect(rect, rad, rad)
     if color is None:  # стеклянная — с объёмной кромкой, как карточка (цветная — сплошная, как в шторке)
@@ -109,42 +117,54 @@ def ring_brush(center, color, color2, frac):
 
 
 def ring(p, center, radius, frac, color, track, width=12, color2=None):
-    """Кольцо прогресса; color2 — второй цвет: дуга с переливом по кругу, как у «Воды» и «Таймера»."""
+    """Кольцо прогресса с мягким свечением дуги; color2 — второй цвет (перелив по кругу)."""
     p.setBrush(Qt.NoBrush)
     p.setPen(QPen(track, width, Qt.SolidLine, Qt.RoundCap))
     p.drawEllipse(center, radius, radius)
     if frac > 0:
-        brush = color
-        if color2 is not None:
-            brush = ring_brush(center, color, color2, frac)
-        p.setPen(QPen(brush, width, Qt.SolidLine, Qt.RoundCap))
         box = QRectF(center.x() - radius, center.y() - radius, 2 * radius, 2 * radius)
-        p.drawArc(box, 90 * 16, int(-min(1.0, frac) * 360 * 16))
+        span = int(-min(1.0, frac) * 360 * 16)
+        glow_c = QColor(color2 or color)
+        glow_c.setAlpha(44)
+        p.setPen(QPen(glow_c, width + 6, Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(box, 90 * 16, span)
+        brush = ring_brush(center, color, color2, frac) if color2 is not None else color
+        p.setPen(QPen(brush, width, Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(box, 90 * 16, span)
 
 
-def bead(p, rect, dark, color=None):
+def bead(p, rect, dark, color=None, hover=False):
     """Круглая кнопка, как в шторке ColorOS 17: ровный светлый полупрозрачный круг (с цветом — сплошной),
     тонкая кромка светится по диагонали — ярче слева сверху и справа снизу."""
     from PySide6.QtGui import QLinearGradient
     rect = QRectF(rect)
     p.save()
     p.setPen(Qt.NoPen)
-    p.setBrush(QColor(color) if color is not None else QColor(255, 255, 255, 42 if dark else 150))
+    if color is not None:
+        bg = QColor(color).lighter(112) if hover else QColor(color)
+        if hover:
+            halo = QColor(color)
+            halo.setAlpha(64)
+            p.setBrush(halo)
+            p.drawEllipse(rect.adjusted(-3, -3, 3, 3))
+    else:
+        bg = QColor(255, 255, 255, (68 if hover else 42) if dark else (195 if hover else 150))
+    p.setBrush(bg)
     p.drawEllipse(rect)
     rim = QLinearGradient(rect.topLeft(), rect.bottomRight())
-    top = 150 if dark else 255
+    top = (210 if hover else 150) if dark else 255
     rim.setColorAt(0, QColor(255, 255, 255, top))
-    rim.setColorAt(0.5, QColor(255, 255, 255, top // 6))
+    rim.setColorAt(0.5, QColor(255, 255, 255, top // 5 if hover else top // 6))
     rim.setColorAt(1, QColor(255, 255, 255, top // 2))
     p.setBrush(Qt.NoBrush)
-    p.setPen(QPen(rim, 1.1))
+    p.setPen(QPen(rim, 1.2 if hover else 1.1))
     p.drawEllipse(rect.adjusted(0.55, 0.55, -0.55, -0.55))
     p.restore()
 
 
-def round_button(p, rect, glyph, fg, dark, color=None):
+def round_button(p, rect, glyph, fg, dark, color=None, hover=False):
     """Круглая стеклянная кнопка со значком, как у «Таймера»; с цветом — главная (белый значок)."""
-    bead(p, rect, dark, color)
+    bead(p, rect, dark, color, hover=hover)
     draw_glyph(p, glyph, rect.center(), QColor("white") if color is not None else fg)
 
 
@@ -185,10 +205,23 @@ def draw_glyph(p, name, c, color):
 
 
 def bar(p, rect, frac, color, track):
+    from PySide6.QtGui import QLinearGradient
+    rad = rect.height() / 2
     p.setPen(Qt.NoPen)
     p.setBrush(track)
-    p.drawRoundedRect(rect, rect.height() / 2, rect.height() / 2)
+    p.drawRoundedRect(rect, rad, rad)
     if frac > 0:
-        p.setBrush(color)
         w = max(rect.height(), rect.width() * min(1.0, frac))
-        p.drawRoundedRect(QRectF(rect.left(), rect.top(), w, rect.height()), rect.height() / 2, rect.height() / 2)
+        fill = QRectF(rect.left(), rect.top(), w, rect.height())
+        base = QColor(color)
+        grad = QLinearGradient(fill.topLeft(), fill.topRight())
+        grad.setColorAt(0.0, base.darker(108))
+        grad.setColorAt(0.72, base)
+        grad.setColorAt(1.0, base.lighter(124))
+        p.setBrush(grad)
+        p.drawRoundedRect(fill, rad, rad)
+        if rect.height() >= 5:
+            sheen = QRectF(fill.left() + rad * 0.5, fill.top() + 0.6, max(0.0, fill.width() - rad), rect.height() * 0.36)
+            if sheen.width() > 2:
+                p.setBrush(QColor(255, 255, 255, 58))
+                p.drawRoundedRect(sheen, sheen.height() / 2, sheen.height() / 2)

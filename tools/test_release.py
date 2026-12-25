@@ -263,6 +263,7 @@ def check_widgets(catalog):
     hs_w = catalog.instances["hoversage"]
     assert hs_w.isVisible() and affinity(hs_w) == 0
     check_hoversage(hs_w, providers)
+    check_v020_widgets(catalog)
     check_media_rims()
     check_bitmap()
     check_counter_config()
@@ -270,6 +271,76 @@ def check_widgets(catalog):
     hs_w.toggle_show_collapsed()
     catalog.toggle(widgets.HoversageWidget)
     assert "hoversage" not in catalog.instances
+
+
+def check_v020_widgets(catalog):
+    import core
+    import page_themes
+    import skins
+    import widgets
+    from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
+    from PySide6.QtGui import QImage, QPainter, QPainterPath
+
+    # New flagship skins + optical helpers (grain, prism gradient, specular rim, theme stage paint).
+    assert {"obsidian", "prism", "aurora"} <= set(skins.SKINS)
+    assert not skins.grain_pixmap().isNull()
+    img = QImage(160, 120, QImage.Format_ARGB32_Premultiplied)
+    for sid in ("obsidian", "prism", "aurora", "liquid", "night"):
+        skins.apply(sid)
+        img.fill(0)
+        p = QPainter(img)
+        try:
+            box = QRectF(16, 16, 128, 88)
+            page_themes.paint_glass(p, box, 18, sid, small=False, light=(sid == "liquid"))
+            path = QPainterPath()
+            path.addRoundedRect(box, 18, 18)
+            skins.specular_rim(p, path, box, QPointF(60, 20), 1.0, sid != "liquid")
+        finally:
+            p.end()
+    skins.apply("liquid")
+
+    # Magnetic SnapGuides alignment lines + screen-share affinity guard.
+    clock = catalog.instances["clock"]
+    player = catalog.instances["player"]
+    snap_pos = QPoint(player.x() + 2, player.y() + 180)
+    snapped = clock.snap(snap_pos, guides=True)
+    assert snapped.x() == player.x()
+    guides = core._snap_guides
+    assert guides is not None and guides.isVisible() and affinity(guides) == 0
+    core.hide_snap_guides()
+    assert not guides.isVisible()
+
+    # Smooth hover fade state machine starts cleanly and stops on leave.
+    clock.enterEvent(None)
+    assert clock._hover_target == 1.0 and clock.hover.isActive()
+    clock._hover_last -= 0.05
+    clock.hover_tick()
+    assert clock._hover_amp > 0.0
+    clock.leaveEvent(None)
+    clock._hover_amp = 0.0
+    clock.hover_tick()
+    assert not clock.hover.isActive()
+
+    # Smoke-render upgraded widgets in dark & light modes at 1.0 and 0.75 scale.
+    sample_gpu = {"name": "RTX 3070 Laptop GPU", "load": 42.0, "temp": 58.0,
+                  "mem": 3480.0, "mem_total": 8192.0, "power": 64.0, "fan": 38.0, "vendor": "nvidia"}
+    with patch.object(widgets.gpu, "query", return_value=sample_gpu):
+        for cls in (widgets.GpuWidget, widgets.ProcessesWidget, widgets.SystemWidget,
+                    widgets.SunWidget, widgets.MoonWidget, widgets.CountdownWidget, widgets.TimerWidget):
+            w = cls()
+            w.preview = True
+            w.keep_bottom = False
+            if cls is widgets.GpuWidget:
+                w.data = sample_gpu
+                w._history.extend([22, 31, 45, 38, 42])
+            for dark in (True, False):
+                w.dark = dark
+                for sc in (1.0, 0.75):
+                    w.set_scale(sc)
+                    assert not w.grab().isNull()
+            w.close()
+            w.deleteLater()
+    assert not catalog.instances["player"].grab().isNull()
 
 
 def check_hoversage(w, providers):
@@ -331,7 +402,9 @@ def check_hoversage(w, providers):
     wheel.angleDelta.return_value = QPoint(0, -120)
     w.wheelEvent(wheel)
     w.wheelEvent(wheel)
-    QTest.qWait(210)
+    deadline = time.monotonic() + 0.6
+    while w._wheel.state() == hs.QVariantAnimation.Running and time.monotonic() < deadline:
+        QTest.qWait(30)
     assert abs(w._scroll - 184) < 0.01, w._scroll
     w._scroll_to(0)
     before = w.grab().toImage()
@@ -482,6 +555,30 @@ def check_bridge():
     assert json.loads(fixture.read_text())["timer"]["left"] == 72
     client.now_checked, client.now_data = time.monotonic(), ["bad"]
     assert client.weather_now() is None
+    # Hoversage quota bridge parsing: valid, aliased, missing, malformed.
+    hs_dir = Path(os.environ["APPDATA"]) / "Hoversage"
+    hs_dir.mkdir(exist_ok=True)
+    (hs_dir / "config.json").write_text(json.dumps({"percent_display": "remaining"}))
+    (hs_dir / "last_good.json").write_text(json.dumps({
+        "providers": [
+            {"id": "claude", "name": "Claude Code", "status": "connected",
+             "bars": [{"label": "5h Session", "used_percent": 32.0, "resets_at": "2099-01-01T00:00:00Z"}]},
+            {"id": "codex_me", "name": "Codex ME", "status": "connected",
+             "bars": [{"label": "5h Session", "used_percent": 15.0}]},
+        ]
+    }))
+    client._hs_checked = -1e9
+    client._hs_sig = None
+    q_claude = client.hoversage_quota("claude")
+    assert q_claude is not None and q_claude["used"] == 32.0 and q_claude["shown"] == 68.0 and q_claude["remaining"]
+    q_codex = client.hoversage_quota("codex")
+    assert q_codex is not None and q_codex["used"] == 15.0
+    assert client.hoversage_quota("unknown_agent") is None
+    (hs_dir / "last_good.json").write_text("{broken json")
+    client._hs_checked = -1e9
+    client._hs_sig = None
+    assert client.hoversage_quota("claude") is None
+    (hs_dir / "last_good.json").unlink(missing_ok=True)
 
 
 def check_cluster(w):
@@ -601,6 +698,17 @@ def check_cluster(w):
             assert w.bubble_rect.isEmpty() and w.wpill_rect.isEmpty()
             if kind == "music":
                 assert w.buttons["seek"].contains(w.bars["seek"].center())
+        # Expanded clock keeps sleek horizontal geometry with weather pill centered cleanly.
+        assert not settle(["clock"], True, True).isNull()
+        # Verify fmt_temp + new flagship skins render cleanly in Dynamic Island chrome.
+        assert di.fmt_temp(28) == "28°" and di.fmt_temp(-4) == "-4°"
+        import skins as di_skins
+        for sid in ("obsidian", "prism", "aurora"):
+            di_skins.apply(sid)
+            w._chrome_key = None
+            assert not settle(["clock", "music"], True).isNull()
+        di_skins.apply("liquid")
+        w._chrome_key = None
         settle(["music", "clock"])
         w.fade = 0.4
         w.grab()
@@ -638,9 +746,9 @@ def check_release():
     assert "Programs\\LiquidDesktopScoob" in installer
     assert repo in bugreport.build_url()
     import applog
-    assert "0.1.3" in bugreport.version() and applog._version(str(Path.cwd())).startswith("0.1.3 ")
-    assert "AppVersion=0.1.3 " in installer and "AppVerName=Liquid Desktop Scoob 0.1.3" in installer
-    assert "version-0.1.3-" in (ROOT / "README.md").read_text("utf-8")
+    assert "0.2.0" in bugreport.version() and applog._version(str(Path.cwd())).startswith("0.2.0 ")
+    assert "AppVersion=0.2.0 " in installer and "AppVerName=Liquid Desktop Scoob 0.2.0" in installer
+    assert "version-0.2.0-" in (ROOT / "README.md").read_text("utf-8")
     assert mods.check_entry(json.loads((ROOT / "mods/index.json").read_text("utf-8"))["mods"][0])
     for source in (repo, "Hirtou/liquid-desktop"):
         client = Mock(build="20261220.0100")

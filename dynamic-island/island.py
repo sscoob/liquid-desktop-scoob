@@ -87,11 +87,11 @@ WORK = ("think", "read", "edit", "run", "web", "greet", "oops")
 SIZES = {("music", False): (236, H), ("music", True): (384, 156), ("music", "mini"): (372, H),
          ("timer", False): (164, H), ("timer", True): (364, 100),
          ("focus", False): (172, H), ("focus", True): (364, 100),
-         ("agent", False): (236, H), ("agent", True): (392, 108),
+         ("agent", False): (236, H), ("agent", True): (396, 118),
          ("call", False): (204, H), ("call", True): (372, 100),
          ("privacy", False): (236, H), ("privacy", True): (236, H),
          ("weather", False): (116, H), ("weather", True): (384, 164),
-         ("clock", False): (116, H), ("clock", True): (236, H),
+         ("clock", False): (116, H), ("clock", True): (262, H),
          ("newyear", False): (150, H), ("newyear", True): (384, 132)}  # «Всегда показывать»: время, наведи — и дата
 # короткие сообщения: ширина; не раскрываются
 TOASTS = {"volume": 270, "clip": 300, "caps": 196, "device": 290, "island": 260, "weather": 300, "layout": 196,
@@ -138,6 +138,14 @@ def mmss(sec):
     sec = max(0, int(math.ceil(sec)))
     h, rest = divmod(sec, 3600)
     return f"{h}:{rest // 60:02d}:{rest % 60:02d}" if h else f"{rest // 60}:{rest % 60:02d}"
+
+
+def fmt_temp(val):
+    """Format temperature cleanly: +29° in Russian, 29° in English/international, -5° everywhere."""
+    t = round(val)
+    if lang.LANG == "ru" and t > 0:
+        return f"+{t}°"
+    return f"{t}°"
 
 
 def ease(t):
@@ -278,6 +286,7 @@ class Island(QWidget):
         self.buttons = {}
         self.bars = {}                        # ползунки: имя -> полоска (перемотка, громкость)
         self.drag, self.drag_value = None, 0.0  # какой ползунок тянут и куда (0..1)
+        self._cursor_pos = None               # позиция курсора над островом (для подсветки кнопок и кромки)
         self.bubble_rect = QRectF()
         self.last_step = time.monotonic()
         self.bg = None                        # размытое то, что под островом
@@ -1198,8 +1207,7 @@ class Island(QWidget):
             self._painted = None
             self.update()
             return
-        g = 4
-        area = self.shapes()[2].boundingRect().adjusted(-max(20, g), -g, g, g).toAlignedRect()
+        area = self.shapes()[2].boundingRect().adjusted(-24, -10, 18, 22).toAlignedRect()
         last = getattr(self, "_painted", None)
         self._painted = area
         self.update(area.united(last) if last is not None else area)
@@ -1410,6 +1418,9 @@ class Island(QWidget):
     def leaveEvent(self, event):
         self.enter_timer.stop()
         self.leave_timer.start()
+        if self._cursor_pos is not None:
+            self._cursor_pos = None
+            self.repaint_area()
         self.unsetCursor()
 
     def set_hover(self, on):
@@ -1462,6 +1473,10 @@ class Island(QWidget):
                 self.set_line(True)
                 return
         self.hover_check(pos)
+        old_pos = self._cursor_pos
+        self._cursor_pos = pos if self.over_island(pos) else None
+        if self._cursor_pos != old_pos:
+            self.repaint_area()
         hot = any(r.contains(pos) for r in self.buttons.values()) or self.bubble_rect.contains(pos) \
             or self.bubble2_rect.contains(pos) \
             or self.wpill_rect.contains(pos)
@@ -1564,6 +1579,8 @@ class Island(QWidget):
         self.update()  # Windows после смены стиля может показать старый кадр — перерисовать целиком
         if want:
             self.enter_timer.stop()
+            if self._cursor_pos is not None:
+                self._cursor_pos = None
             if self.hover and not self.leave_timer.isActive():
                 self.leave_timer.start()
 
@@ -1708,6 +1725,20 @@ class Island(QWidget):
         pm.fill(Qt.transparent)
         p = QPainter(pm)
         p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        # Floating multi-layer ambient + contact shadow beneath the island assembly
+        is_line = bool(self.view and self.view[0] == "line")
+        if not is_line:
+            p.save()
+            p.setPen(Qt.NoPen)
+            for dy, spread, alpha in ((10.0, 4.0, 14 if DARK else 11), (6.0, 2.5, 22 if DARK else 16),
+                                      (3.0, 1.0, 32 if DARK else 22), (1.5, 0.0, 38 if DARK else 20)):
+                p.setBrush(QColor(0, 0, 0, alpha))
+                if spread > 0:
+                    p.setPen(QPen(QColor(0, 0, 0, alpha), spread * 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                else:
+                    p.setPen(Qt.NoPen)
+                p.drawPath(path.translated(0.0, dy))
+            p.restore()
         # стекло: размытое то, что под островом, притемнённое дымкой
         p.save()
         p.setClipPath(path)
@@ -1726,8 +1757,10 @@ class Island(QWidget):
             p.setOpacity(k)
             p.fillPath(path, brush)
             p.setOpacity(1.0)
-        # блика сверху больше нет — как у виджетов (ColorOS 17): объём даёт только кромка (skins.bevel ниже)
-        box = path.boundingRect()
+        # Subtle frosted micro-grain texture cached inside chrome
+        p.setOpacity(0.36 if DARK else 0.18)
+        p.drawTiledPixmap(box, skins.grain_pixmap())
+        p.setOpacity(1.0)
         p.restore()
         # кромка: тонкий свет, ярче снизу, с оттенком дела
         glow = skins.glow_colors()
@@ -1773,6 +1806,8 @@ class Island(QWidget):
         # стекло, блик и кромка меняются только с формой и снимком под островом — готовая картинка;
         # каждый кадр это одно копирование, а не размытое стекло, градиенты и обводка заново
         p.drawPixmap(0, 0, self.chrome(path))
+        if self._cursor_pos is not None and not (self.view and self.view[0] == "line"):
+            skins.specular_rim(p, path, path.boundingRect(), self._cursor_pos, 0.85, DARK, radius=135.0)
         if self.view and self.view[0] == "line" and pill.height() < H * 0.6:
             # линия: светлая полоска поверх стекла, чтобы её было видно на любом фоне; вокруг — почти
             # невидимое поле (иначе Windows пропускает мышь сквозь прозрачное и навести на линию нельзя)
@@ -1829,12 +1864,20 @@ class Island(QWidget):
             self.wpill_rect = wp
             p.save()
             p.setOpacity(a * min(1.0, (wp.width() / WPILL_W - 0.6) / 0.4))
+            if self._cursor_pos is not None and wp.contains(self._cursor_pos):
+                p.setPen(Qt.NoPen)
+                p.setBrush(soft(26))
+                p.drawRoundedRect(wp, wp.height() / 2, wp.height() / 2)
             self.draw_wpill(p, wp)
             p.restore()
         if bub.height() > H * 0.6 and second and self.want_bubble and self.bubble.target:
             self.bubble_rect = bub
             p.save()
             p.setOpacity(a * min(1.0, (bub.height() / H - 0.6) / 0.4))
+            if self._cursor_pos is not None and bub.contains(self._cursor_pos):
+                p.setPen(Qt.NoPen)
+                p.setBrush(soft(26))
+                p.drawRoundedRect(bub, bub.height() / 2, bub.height() / 2)
             self.draw_mini(p, bub, second)
             p.restore()
         if not blob.isEmpty() and self.swap:  # летящая капля несёт своё содержимое и растворяет его в капсуле
@@ -1854,6 +1897,10 @@ class Island(QWidget):
             self.bubble2_rect = bub2
             p.save()
             p.setOpacity(a * min(1.0, (bub2.height() / H - 0.6) / 0.4))
+            if self._cursor_pos is not None and bub2.contains(self._cursor_pos):
+                p.setPen(Qt.NoPen)
+                p.setBrush(soft(26))
+                p.drawRoundedRect(bub2, bub2.height() / 2, bub2.height() / 2)
             self.draw_mini(p, bub2, third)
             p.restore()
 
@@ -1913,7 +1960,12 @@ class Island(QWidget):
         не раскрывая."""
         for name, dx in (("prev", -84), ("play", -52), ("next", -20)):
             c = QPointF(r.right() + dx, r.center().y())
-            self.buttons[name] = QRectF(c.x() - 15, r.top(), 30, r.height())  # по высоте всей капсулы — легко попасть
+            hit_r = QRectF(c.x() - 15, r.top(), 30, r.height())  # по высоте всей капсулы — легко попасть
+            self.buttons[name] = hit_r
+            if self._cursor_pos is not None and hit_r.contains(self._cursor_pos):
+                p.setPen(Qt.NoPen)
+                p.setBrush(soft(36))
+                p.drawEllipse(c, 12.5, 12.5)
             p.save()
             p.translate(c)
             p.scale(0.82, 0.82)  # значки те же, что в раскрытой карточке, чуть мельче под высоту капсулы
@@ -1925,7 +1977,13 @@ class Island(QWidget):
         if not s:
             return
         playing = s.get("playing")
+        color = self.kind_color("music")
         if big == "mini":  # сменился трек: обложка, название · исполнитель, эквалайзер и ⏮ ⏯ ⏭
+            if self.color is not None:
+                wash = QRadialGradient(QPointF(r.left() + 26, r.center().y()), 96)
+                wash.setColorAt(0.0, with_alpha(color, 0.24 if DARK else 0.16))
+                wash.setColorAt(1.0, with_alpha(color, 0.0))
+                p.fillRect(r, wash)
             self.cover(p, QRectF(r.left() + 6, r.top() + 6, 24, 24), 8)
             self.track_arrows(p, r, playing)
             x, w = r.left() + 40, r.width() - 40 - 46 - 96
@@ -1943,12 +2001,34 @@ class Island(QWidget):
             self.eq(p, r.right() - 36 - 96, r.center().y(), playing)
             return
         if not big:  # капсула: обложка, эквалайзер и ⏮ ⏯ ⏭ — переключать и ставить на паузу, не раскрывая
+            if self.color is not None:
+                wash = QRadialGradient(QPointF(r.left() + 26, r.center().y()), 80)
+                wash.setColorAt(0.0, with_alpha(color, 0.24 if DARK else 0.16))
+                wash.setColorAt(1.0, with_alpha(color, 0.0))
+                p.fillRect(r, wash)
             self.cover(p, QRectF(r.left() + 6, r.top() + 6, 24, 24), 8)
             self.eq(p, r.left() + 40, r.center().y(), playing)
             self.track_arrows(p, r, playing)
             return
-        color = self.kind_color("music")
-        self.cover(p, QRectF(r.left() + 16, r.top() + 16, 66, 66), 16)
+        # Ambient album-art color wash inside the expanded music glass card
+        if self.color is not None:
+            bloom = QRadialGradient(QPointF(r.left() + 58, r.top() + 52), r.width() * 0.62)
+            bloom.setColorAt(0.0, with_alpha(color, 0.28 if DARK else 0.18))
+            bloom.setColorAt(0.55, with_alpha(color, 0.08 if DARK else 0.05))
+            bloom.setColorAt(1.0, with_alpha(color, 0.0))
+            p.fillRect(r, bloom)
+        art_r = QRectF(r.left() + 16, r.top() + 16, 66, 66)
+        # Soft luminous album shadow/halo
+        p.setPen(Qt.NoPen)
+        p.setBrush(with_alpha(color, 0.30 if DARK else 0.20))
+        p.drawRoundedRect(art_r.adjusted(-2, 2, 2, 4), 18, 18)
+        self.cover(p, art_r, 16)
+        # Subtle sleeve gloss
+        gloss = QLinearGradient(art_r.topLeft(), art_r.bottomRight())
+        gloss.setColorAt(0.0, QColor(255, 255, 255, 38))
+        gloss.setColorAt(0.45, QColor(255, 255, 255, 0))
+        p.setBrush(gloss)
+        p.drawRoundedRect(art_r, 16, 16)
         x, w = r.left() + 98, r.width() - 98 - 54
         p.setFont(font(15))
         p.setPen(FG)
@@ -1959,7 +2039,7 @@ class Island(QWidget):
         p.drawText(QRectF(x, r.top() + 46, w, 18), Qt.AlignLeft | Qt.AlignVCenter,
                    elide(s.get("artist") or "", font(12, "Segoe UI"), w))
         self.eq(p, r.right() - 40, r.top() + 33, playing, 16, 3.5)
-        # прогресс с бегущим светом
+        # прогресс с цветным бегущим светом кометы в тон обложке
         pos, dur = self.music_pos(), s.get("duration") or 0
         bar = QRectF(r.left() + 58, r.top() + 98, r.width() - 116, 5)
         if dur and s.get("can_seek", True):  # ползунок: клик или перетаскивание — перемотка
@@ -1969,7 +2049,17 @@ class Island(QWidget):
                 pos = self.drag_value * dur
         # комета: нажали на полоску — стягивается в точку, её и тянут
         self.comet.set(1 if self.drag == "seek" else 0)
-        skins.paint_comet(p, bar, pos / dur if dur else 0.0, FG, self.comet.value())
+        frac = pos / dur if dur else 0.0
+        skins.paint_comet(p, bar, frac, FG, self.comet.value(), glow=color if self.color is not None else None)
+        if self.drag == "seek" and dur:
+            hx = bar.left() + bar.height() / 2 + (bar.width() - bar.height()) * max(0.0, min(1.0, frac))
+            bub_r = QRectF(hx - 22, bar.top() - 24, 44, 18)
+            p.setPen(QPen(soft(60), 1))
+            p.setBrush(QColor(18, 20, 28, 225) if DARK else QColor(250, 250, 254, 235))
+            p.drawRoundedRect(bub_r, 6, 6)
+            p.setFont(font(10, "Bahnschrift SemiBold"))
+            p.setPen(FG)
+            p.drawText(bub_r, Qt.AlignCenter, mmss(pos))
         p.setFont(font(11, "Bahnschrift"))
         p.setPen(DIM)
         p.drawText(QRectF(r.left() + 12, bar.center().y() - 8, 40, 16), Qt.AlignRight | Qt.AlignVCenter, mmss(pos))
@@ -1981,19 +2071,32 @@ class Island(QWidget):
                 continue
             rect = QRectF(cx + dx - rad, cy - rad, 2 * rad, 2 * rad)
             self.buttons[name] = rect
+            hov = self._cursor_pos is not None and rect.contains(self._cursor_pos)
             if name in ("shuffle", "repeat"):  # как в Spotify: включено — зелёным и точка снизу
+                if hov:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(soft(32))
+                    p.drawEllipse(rect.adjusted(-2, -2, 2, 2))
                 on = s.get("shuffle") if name == "shuffle" else s.get("repeat")
-                toggle_glyph(p, name, rect.center(), GREEN if on else DIM, s.get("repeat") == 1)
+                toggle_glyph(p, name, rect.center(), GREEN if on else (FG if hov else DIM), s.get("repeat") == 1)
                 if on:
                     p.setPen(Qt.NoPen)
                     p.setBrush(GREEN)
                     p.drawEllipse(QPointF(rect.center().x(), rect.center().y() + 11), 1.6, 1.6)
             elif name == "play":
+                if hov:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(with_alpha(color if self.color is not None else FG, 0.32))
+                    p.drawEllipse(rect.adjusted(-3.5, -3.5, 3.5, 3.5))
                 p.setPen(Qt.NoPen)
                 p.setBrush(FG)
                 p.drawEllipse(rect)
                 glyph(p, name, rect.center(), INV, playing)
             else:
+                if hov:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(soft(36))
+                    p.drawEllipse(rect.adjusted(-2, -2, 2, 2))
                 glyph(p, name, rect.center(), FG, playing)
 
     # таймер и помидор
@@ -2064,24 +2167,32 @@ class Island(QWidget):
         p.drawText(QRectF(r.left() + 40, r.top(), r.width() - 56, r.height()), Qt.AlignRight | Qt.AlignVCenter, text)
 
     def draw_clock(self, p, r, big):
-        """Время (как в часах Windows: 24/12 ч по системе); раскрыт наведением — ещё и день недели с датой."""
+        """Время (как в часах Windows: 24/12 ч по системе); раскрыт наведением — с секундами и датой."""
         from PySide6.QtCore import QDateTime, QLocale
         now = QDateTime.currentDateTime()
         loc = QLocale(lang.LANG) if lang.LANG else QLocale.system()
         twelve = "AP" in QLocale.system().timeFormat(QLocale.ShortFormat).upper()
-        text = loc.toString(now.time(), "h:mm AP" if twelve else "HH:mm")
         p.setPen(FG)
         if not big:
+            text = loc.toString(now.time(), "h:mm AP" if twelve else "HH:mm")
             p.setFont(font(17 if len(text) <= 5 else 14, "Bahnschrift SemiBold"))
             p.drawText(r, Qt.AlignCenter, text)
             return
+        text = loc.toString(now.time(), "h:mm:ss AP" if twelve else "HH:mm:ss")
         date = loc.toString(now.date(), "ddd, d MMM")
-        p.setFont(font(17, "Bahnschrift SemiBold"))
+        # Subtle glowing live indicator dot on the left for balanced horizontal rhythm
+        p.setPen(Qt.NoPen)
+        p.setBrush(with_alpha(BLUE, 0.30))
+        p.drawEllipse(QPointF(r.left() + 18, r.center().y()), 5.0, 5.0)
+        p.setBrush(with_alpha(BLUE, 0.92))
+        p.drawEllipse(QPointF(r.left() + 18, r.center().y()), 2.4, 2.4)
+        p.setFont(font(15 if twelve else 17, "Bahnschrift SemiBold"))
+        p.setPen(FG)
         tw = p.fontMetrics().horizontalAdvance(text)
-        p.drawText(QRectF(r.left() + 20, r.top(), tw + 4, r.height()), Qt.AlignLeft | Qt.AlignVCenter, text)
+        p.drawText(QRectF(r.left() + 28, r.top(), tw + 6, r.height()), Qt.AlignLeft | Qt.AlignVCenter, text)
         p.setFont(font(13))
         p.setPen(DIM)
-        p.drawText(QRectF(r.left() + 30 + tw, r.top(), r.width() - tw - 50, r.height()),
+        p.drawText(QRectF(r.left() + 34 + tw, r.top(), r.right() - (r.left() + 34 + tw) - 18, r.height()),
                    Qt.AlignRight | Qt.AlignVCenter, date)
 
     # ---------- Новый год ----------
@@ -2238,23 +2349,63 @@ class Island(QWidget):
                 p.setPen(DIM)
                 p.drawText(QRectF(r.right() - 64, r.top(), 50, r.height()), Qt.AlignRight | Qt.AlignVCenter, elapsed)
             return
+        # Subtle ambient agent aura behind pixel sprite
+        aura = QRadialGradient(QPointF(r.left() + 62, r.center().y()), 74)
+        aura.setColorAt(0.0, with_alpha(color, 0.24 if DARK else 0.16))
+        aura.setColorAt(1.0, with_alpha(color, 0.0))
+        p.fillRect(r, aura)
         # персонаж целиком — с лупой, листком, терминалом (у всех помощников одинаково)
-        ag.sprite(p, r.left() + 20, r.top() + 42, 4, st, who=who)
+        ag.sprite(p, r.left() + 20, r.top() + 44, 4, st, who=who)
         x, w = r.left() + 124, r.width() - 124 - 20
-        p.setFont(font(12, "Segoe UI"))
-        p.setPen(DIM)
-        p.drawText(QRectF(x, r.top() + 18, w, 18), Qt.AlignLeft | Qt.AlignVCenter, ag.NAMES.get(who, who))
+        # Sleek agent badge pill + elapsed timer
+        name_str = ag.NAMES.get(who, who)
+        f_badge = font(11, "Segoe UI Semibold")
+        bw = QFontMetricsF(f_badge).horizontalAdvance(name_str) + 22
+        brect = QRectF(x, r.top() + 12, bw, 20)
+        p.setPen(QPen(with_alpha(color, 0.35), 1))
+        p.setBrush(with_alpha(color, 0.16 if DARK else 0.18))
+        p.drawRoundedRect(brect, 10, 10)
+        p.setPen(Qt.NoPen)
+        p.setBrush(color)
+        p.drawEllipse(QPointF(brect.left() + 9, brect.center().y()), 3.0, 3.0)
+        p.setFont(f_badge)
+        p.setPen(color.lighter(130) if DARK else color.darker(150))
+        p.drawText(brect.adjusted(16, 0, -5, 0), Qt.AlignLeft | Qt.AlignVCenter, name_str)
         if elapsed:
-            p.setFont(font(13, "Bahnschrift"))
-            p.drawText(QRectF(x, r.top() + 18, w, 18), Qt.AlignRight | Qt.AlignVCenter, elapsed)
-        p.setFont(font(17))
+            p.setFont(font(13, "Bahnschrift SemiBold"))
+            p.setPen(DIM)
+            p.drawText(QRectF(x, r.top() + 13, w, 18), Qt.AlignRight | Qt.AlignVCenter, elapsed)
+        p.setFont(font(16))
         p.setPen(color if call else FG)
-        p.drawText(QRectF(x, r.top() + 38, w, 26), Qt.AlignLeft | Qt.AlignVCenter, elide(text, font(17), w))
+        p.drawText(QRectF(x, r.top() + 35, w, 24), Qt.AlignLeft | Qt.AlignVCenter, elide(text, font(16), w))
         if detail:
             p.setFont(font(12, "Segoe UI"))
             p.setPen(DIM)
-            p.drawText(QRectF(x, r.top() + 66, w, 20), Qt.AlignLeft | Qt.AlignVCenter,
+            p.drawText(QRectF(x, r.top() + 58, w, 18), Qt.AlignLeft | Qt.AlignVCenter,
                        elide(detail, font(12, "Segoe UI"), w))
+        # Live Hoversage quota strip for the active AI agent (if available)
+        quota = widgets.hoversage_quota(who)
+        if quota is not None:
+            qy = r.bottom() - 32
+            used = quota["used"]
+            qc = RED if used >= 95 else ORANGE if used >= 75 else GREEN
+            pct_s = f"{round(quota['shown'])}% {'left' if quota['remaining'] else 'used'}"
+            qtxt = f"{quota['label']} · {pct_s}" + (f" · {quota['reset']}" if quota["reset"] else "")
+            p.setFont(font(10, "Segoe UI Semibold"))
+            p.setPen(DIM)
+            p.drawText(QRectF(x, qy, w, 13), Qt.AlignLeft | Qt.AlignVCenter, elide(qtxt, font(10, "Segoe UI Semibold"), w))
+            qbar = QRectF(x, qy + 15, w, 5.0)
+            p.setPen(Qt.NoPen)
+            p.setBrush(soft(32))
+            p.drawRoundedRect(qbar, 2.5, 2.5)
+            frac = max(0.0, min(1.0, quota["shown"] / 100.0))
+            if frac > 0:
+                fw = max(5.0, qbar.width() * frac)
+                qg = QLinearGradient(qbar.left(), 0, qbar.left() + fw, 0)
+                qg.setColorAt(0.0, qc.darker(108))
+                qg.setColorAt(1.0, qc.lighter(120))
+                p.setBrush(qg)
+                p.drawRoundedRect(QRectF(qbar.left(), qbar.top(), fw, qbar.height()), 2.5, 2.5)
 
     # короткие сообщения
 
@@ -2274,10 +2425,16 @@ class Island(QWidget):
             if level > 0 and not muted:
                 done = QRectF(bar.left(), bar.top(), max(6.0, bar.width() * level), bar.height())
                 grad = QLinearGradient(done.topLeft(), done.topRight())
-                grad.setColorAt(0, QColor(255, 255, 255, 170))
+                grad.setColorAt(0, with_alpha(BLUE, 0.85))
                 grad.setColorAt(1, FG)
                 p.setBrush(grad)
                 p.drawRoundedRect(done, 3, 3)
+                tip = QPointF(done.right() - 2.0, done.center().y())
+                tg = QRadialGradient(tip, 10.0)
+                tg.setColorAt(0.0, with_alpha(FG, 0.55))
+                tg.setColorAt(1.0, with_alpha(FG, 0.0))
+                p.setBrush(tg)
+                p.drawEllipse(tip, 10.0, 10.0)
             p.setFont(font(14, "Bahnschrift SemiBold"))
             p.setPen(DIM if muted else FG)
             p.drawText(QRectF(r.right() - 52, r.top(), 38, r.height()), Qt.AlignRight | Qt.AlignVCenter,
@@ -2336,7 +2493,7 @@ class Island(QWidget):
                 p.setFont(font(13, "Bahnschrift SemiBold"))
                 p.setPen(DIM)
                 p.drawText(QRectF(r.right() - 14 - tw, r.top(), tw, r.height()), Qt.AlignRight | Qt.AlignVCenter,
-                           f"{temp:+d}°")
+                           fmt_temp(temp))
         elif kind == "layout":  # сменили раскладку
             badge = QRectF(r.left() + 10, cy - 11, 42, 22)
             p.setPen(Qt.NoPen)
@@ -2538,7 +2695,7 @@ class Island(QWidget):
         p.drawPixmap(QRectF(r.left() + 7, cy - 11, 22, 22).toRect(), wicons.pixmap(kind, 22))
         p.setFont(font(13, "Bahnschrift SemiBold"))
         p.setPen(FG)
-        p.drawText(QRectF(r.left() + 30, r.top(), r.width() - 36, r.height()), Qt.AlignCenter, f"{wx.get('temp', 0):+d}°")
+        p.drawText(QRectF(r.left() + 30, r.top(), r.width() - 36, r.height()), Qt.AlignCenter, fmt_temp(wx.get('temp', 0)))
 
     def draw_weather(self, p, r, big):
         """Погода, когда ничего не происходит. Свёрнута: значок и температура. Раскрыта: сейчас крупно,
@@ -2547,7 +2704,7 @@ class Island(QWidget):
         if not wx:
             return
         kind = wicons.weather_kind(wx.get("code", 3), wx.get("is_day", 1))
-        temp = f"{wx['temp']:+d}°"
+        temp = fmt_temp(wx['temp'])
         cy = r.center().y()
         if not big:
             p.drawPixmap(QRectF(r.left() + 10, cy - 12, 24, 24).toRect(), wicons.pixmap(kind, 24))
@@ -2555,8 +2712,16 @@ class Island(QWidget):
             p.setPen(FG)
             p.drawText(QRectF(r.left() + 38, r.top(), r.width() - 48, r.height()), Qt.AlignCenter, temp)
             return
-        x0, top = r.left() + 22, r.top() + 14
-        p.drawPixmap(QRectF(x0, top + 2, 50, 50).toRect(), wicons.pixmap(kind, 50))
+        # Atmospheric sky wash inside expanded weather card
+        code = wx.get("code", 3)
+        is_day = wx.get("is_day", 1)
+        sky_c = QColor("#60a5fa") if code >= 51 else (QColor("#ffb547") if is_day else QColor("#6366f1"))
+        sky = QRadialGradient(QPointF(r.left() + 54, r.top() + 34), r.width() * 0.65)
+        sky.setColorAt(0.0, with_alpha(sky_c, 0.24 if DARK else 0.18))
+        sky.setColorAt(1.0, with_alpha(sky_c, 0.0))
+        p.fillRect(r, sky)
+        x0, top = r.left() + 22, r.top() + 11
+        p.drawPixmap(QRectF(x0, top + 3, 50, 50).toRect(), wicons.pixmap(kind, 50))
         p.setFont(font(36, "Bahnschrift SemiBold"))
         p.setPen(FG)
         tw = QFontMetricsF(font(36, "Bahnschrift SemiBold")).horizontalAdvance(temp)
@@ -2565,30 +2730,35 @@ class Island(QWidget):
         tx = x0 + 60 + tw + 14
         right = r.right() - 22
         p.setFont(font(13))
-        p.drawText(QRectF(tx, top + 6, right - tx, 20), Qt.AlignLeft | Qt.AlignVCenter,
+        p.drawText(QRectF(tx, top + 4, right - tx, 20), Qt.AlignLeft | Qt.AlignVCenter,
                    elide((wx.get("text") or "").capitalize(), font(13), right - tx))
         bits = []
         if wx.get("hi") is not None and wx.get("lo") is not None:
-            bits.append(f"↑{wx['hi']:+d}° ↓{wx['lo']:+d}°")
+            bits.append(f"↑{fmt_temp(wx['hi'])} ↓{fmt_temp(wx['lo'])}")
         if wx.get("feels") is not None and wx["feels"] != wx["temp"]:
-            bits.append(tr("ощущается {}").format(f"{wx['feels']:+d}°"))
+            bits.append(tr("ощущается {}").format(fmt_temp(wx['feels'])))
         line2 = " · ".join(bits) or wx.get("city", "")
         p.setFont(font(11, "Segoe UI"))
         p.setPen(DIM)
-        p.drawText(QRectF(tx, top + 28, right - tx, 18), Qt.AlignLeft | Qt.AlignVCenter, elide(line2, font(11, "Segoe UI"), right - tx))
+        p.drawText(QRectF(tx, top + 24, right - tx, 18), Qt.AlignLeft | Qt.AlignVCenter, elide(line2, font(11, "Segoe UI"), right - tx))
         if bits and wx.get("city"):
-            p.drawText(QRectF(tx, top + 44, right - tx, 16), Qt.AlignLeft | Qt.AlignVCenter,
+            p.drawText(QRectF(tx, top + 41, right - tx, 16), Qt.AlignLeft | Qt.AlignVCenter,
                        elide(wx["city"], font(11, "Segoe UI"), right - tx))
         # следующие часы
         hours = wx.get("hours") or []
         if hours:
             y = r.top() + 82
-            p.setPen(Qt.NoPen)
-            p.setBrush(soft(16))
             strip = QRectF(r.left() + 14, y - 6, r.width() - 28, r.bottom() - 12 - (y - 6))
+            p.setPen(QPen(soft(28), 1))
+            p.setBrush(soft(16))
             p.drawRoundedRect(strip, 18, 18)
             step = strip.width() / len(hours)
             for i, hh in enumerate(hours):
+                slot = QRectF(strip.left() + step * i + 2, strip.top() + 2, step - 4, strip.height() - 4)
+                if self._cursor_pos is not None and slot.contains(self._cursor_pos):
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(soft(26))
+                    p.drawRoundedRect(slot, 14, 14)
                 cx = strip.left() + step * (i + 0.5)
                 p.setFont(font(10, "Segoe UI"))
                 p.setPen(DIM)
@@ -2597,7 +2767,7 @@ class Island(QWidget):
                              wicons.pixmap(wicons.weather_kind(hh["code"], hh.get("day", 1)), 22))
                 p.setFont(font(12, "Bahnschrift SemiBold"))
                 p.setPen(FG)
-                p.drawText(QRectF(cx - 30, y + 40, 60, 16), Qt.AlignCenter, f"{hh['temp']:+d}°")
+                p.drawText(QRectF(cx - 30, y + 40, 60, 16), Qt.AlignCenter, fmt_temp(hh['temp']))
                 if hh.get("pop"):  # дождь / снег вероятен — синим под температурой
                     p.setFont(font(9, "Segoe UI"))
                     p.setPen(QColor("#5ab8ff"))
@@ -2772,9 +2942,10 @@ class Island(QWidget):
 
     def draw_mini(self, p, r, kind):
         c = r.center()
-        if kind == "clock":  # время каплей справа: текст под ширину капли
-            from PySide6.QtCore import QTime
-            text = QTime.currentTime().toString("HH:mm")
+        if kind == "clock":  # время каплей справа: системный 12/24ч формат под ширину капли
+            from PySide6.QtCore import QLocale, QTime
+            twelve = "AP" in QLocale.system().timeFormat(QLocale.ShortFormat).upper()
+            text = QTime.currentTime().toString("h:mm" if twelve else "HH:mm")
             size = 13
             while size > 8:
                 p.setFont(font(size, "Bahnschrift SemiBold"))

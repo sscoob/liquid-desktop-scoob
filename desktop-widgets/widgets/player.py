@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 
 import numpy as np
 from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
 
 from PySide6.QtWidgets import QInputDialog, QMessageBox
 
@@ -342,6 +342,8 @@ class PlayerWidget(DesktopWidget):
         self.source = None
         self.color = None
         self.buttons = {}
+        self._hover_btn = None
+        self.setMouseTracking(True)
         self.comet = skins.Morph()  # полоска перемотки: комета, а когда тянут — точка
         self.seek_to = None         # куда тянут (0..1), пока держат
         self.seek_bar = QRectF()
@@ -427,22 +429,47 @@ class PlayerWidget(DesktopWidget):
             self.wave_on = False
 
     def draw_wave(self, p, rect, color):
-        """Полоски по высоте rect (от средней линии вверх и вниз), цветом обложки."""
+        """Полоски по высоте rect (от средней линии вверх и вниз), с мягким градиентом цвета обложки."""
         n = WAVE_N
         if rect.height() < 4 or not float(self.wave.max()):
             return
         step = rect.width() / n
-        bw = max(1.5, step * 0.5)
+        bw = max(1.6, step * 0.52)
         c = QColor(color)
-        c.setAlphaF(0.55)
+        grad = QLinearGradient(0, rect.top(), 0, rect.bottom())
+        edge = QColor(c)
+        edge.setAlphaF(0.32)
+        mid_c = c.lighter(128)
+        mid_c.setAlphaF(0.82)
+        grad.setColorAt(0.0, edge)
+        grad.setColorAt(0.5, mid_c)
+        grad.setColorAt(1.0, edge)
         p.setPen(Qt.NoPen)
-        p.setBrush(c)
+        p.setBrush(grad)
         mid, half = rect.center().y(), rect.height() / 2
         for i, v in enumerate(self.wave):
             hh = max(0.0, float(v)) * half
             if hh < 0.6:
                 continue
             p.drawRoundedRect(QRectF(rect.left() + i * step + (step - bw) / 2, mid - hh, bw, 2 * hh), bw / 2, bw / 2)
+
+    def mouseMoveEvent(self, event):
+        super().mouseMoveEvent(event)
+        if self._drag is not None or getattr(self, "_slider", False):
+            return
+        pos = event.position() / self.scale()
+        hit = next((name for name, rect in self.buttons.items() if rect.contains(pos)), None)
+        if hit != self._hover_btn:
+            self._hover_btn = hit
+            self.setCursor(Qt.PointingHandCursor if hit is not None else Qt.ArrowCursor)
+            self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if self._hover_btn is not None:
+            self._hover_btn = None
+            self.unsetCursor()
+            self.update()
 
     # ---------- «Дальше» (очередь Spotify) ----------
 
@@ -688,38 +715,76 @@ class PlayerWidget(DesktopWidget):
                 y += 38
             return
 
-        # мягкая подсветка цветом обложки
+        # мягкая подсветка цветом обложки + радиальное свечение за ней
         if self.color is not None:
             clip = QPainterPath()
             clip.addRoundedRect(r, RADIUS, RADIUS)
             p.setClipPath(clip)
             glow = QLinearGradient(r.topLeft(), r.topRight())
             c1, c2 = QColor(self.color), QColor(self.color)
-            c1.setAlpha(110 if dark else 80)
+            c1.setAlpha(122 if dark else 88)
             c2.setAlpha(0)
             glow.setColorAt(0, c1)
-            glow.setColorAt(0.75, c2)
+            glow.setColorAt(0.82, c2)
             p.fillRect(r, glow)
+            rg = QRadialGradient(QPointF(r.left() + 85, r.center().y()), r.height() * 0.95)
+            rc = QColor(self.color)
+            rc.setAlpha(72 if dark else 48)
+            rg.setColorAt(0.0, rc)
+            rg.setColorAt(1.0, QColor(rc.red(), rc.green(), rc.blue(), 0))
+            p.fillRect(r, rg)
             p.setClipping(False)
 
-        # обложка
+        # обложка (или фирменная стеклянная виниловая плитка, пока обложки нет)
         side = r.height() - 32
         cover = QRectF(r.left() + 16, r.top() + 16, side, side)
         path = QPainterPath()
-        path.addRoundedRect(cover, 14, 14)
+        path.addRoundedRect(cover, 16, 16)
+        # Soft drop shadow behind cover tile
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 62 if dark else 34))
+        p.drawRoundedRect(cover.translated(0, 3).adjusted(-1, -1, 1, 1), 17, 17)
         if self.cover is not None:
             p.save()
             p.setClipPath(path)
             img = self.cover
             crop = min(img.width(), img.height())
             p.drawImage(cover, img, QRectF((img.width() - crop) / 2, (img.height() - crop) / 2, crop, crop))
+            # Subtle top-left gloss on album sleeve
+            gloss = QLinearGradient(cover.topLeft(), cover.bottomRight())
+            gloss.setColorAt(0.0, QColor(255, 255, 255, 36))
+            gloss.setColorAt(0.45, QColor(255, 255, 255, 0))
+            p.fillRect(cover, gloss)
             p.restore()
-            p.setPen(QPen(QColor(255, 255, 255, 60), 1))
+            p.setPen(QPen(QColor(255, 255, 255, 80), 1))
             p.setBrush(Qt.NoBrush)
             p.drawPath(path)
         else:
+            # Sleek iridescent vinyl glass disc placeholder
+            c_acc = QColor(self.color or skins.ACCENT)
+            c_acc2 = QColor(skins.ACCENT2)
+            bg_g = QLinearGradient(cover.topLeft(), cover.bottomRight())
+            bg_g.setColorAt(0.0, QColor(c_acc.red(), c_acc.green(), c_acc.blue(), 175 if dark else 145))
+            bg_g.setColorAt(1.0, QColor(c_acc2.red(), c_acc2.green(), c_acc2.blue(), 105 if dark else 95))
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(128, 128, 140, 70))
+            p.setBrush(bg_g)
+            p.drawPath(path)
+            vc = cover.center()
+            vr = cover.width() * 0.36
+            p.setBrush(QColor(14, 16, 24, 185 if dark else 135))
+            p.drawEllipse(vc, vr, vr)
+            p.setBrush(Qt.NoBrush)
+            for rr in (0.82, 0.64, 0.46):
+                p.setPen(QPen(QColor(255, 255, 255, 36), 0.9))
+                p.drawEllipse(vc, vr * rr, vr * rr)
+            p.setPen(Qt.NoPen)
+            p.setBrush(c_acc.lighter(135))
+            p.drawEllipse(vc, vr * 0.28, vr * 0.28)
+            p.setBrush(QColor(18, 20, 28, 230))
+            p.drawEllipse(vc, vr * 0.09, vr * 0.09)
+            skins.bevel(p, path, cover, dark, 0.5)
+            p.setPen(QPen(QColor(255, 255, 255, 72), 1))
+            p.setBrush(Qt.NoBrush)
             p.drawPath(path)
 
         # текст: трек, исполнитель, откуда
@@ -761,21 +826,22 @@ class PlayerWidget(DesktopWidget):
             wave_top = r.top() + 72
         self.draw_wave(p, QRectF(x, wave_top, w, r.top() + 86 - wave_top), self.color or fg)
 
-        # прогресс
+        # прогресс с цветным свечением кометы в тон обложке
         pos, dur = self.position(), s["duration"]
-        bar = QRectF(x, r.top() + 90, w, 4)
+        bar = QRectF(x, r.top() + 90, w, 4.5)
         self.seek_bar = bar
         if dur and s.get("can_seek"):
             self.buttons["seek"] = bar.adjusted(-4, -8, 4, 8)  # по тонкой полоске легко промахнуться
         if dur and self.seek_to is not None:  # тянут — время и точка там, куда тянут
             pos = self.seek_to * dur
-        skins.paint_comet(p, bar, pos / dur if dur else 0.0, fg, self.comet.value())
+        comet_glow = self.color.lighter(135) if (self.color is not None and dark) else self.color
+        skins.paint_comet(p, bar, pos / dur if dur else 0.0, fg, self.comet.value(), glow=comet_glow)
         p.setFont(tiny)
         p.setPen(dim)
         p.drawText(QRectF(x, bar.bottom() + 4, 60, 14), Qt.AlignLeft | Qt.AlignVCenter, mmss(pos))
         p.drawText(QRectF(bar.right() - 60, bar.bottom() + 4, 60, 14), Qt.AlignRight | Qt.AlignVCenter, mmss(dur))
 
-        # кнопки 🔀 ⏮ ⏯ ⏭ 🔁 — рисуем сами
+        # кнопки 🔀 ⏮ ⏯ ⏭ 🔁 с мягкой подсветкой при наведении
         cy = r.bottom() - 26
         cx = x + w / 2
         for name, dx, rad in (("shuffle", -70, 11), ("prev", -38, 14), ("play", 0, 19), ("next", 38, 14),
@@ -784,19 +850,32 @@ class PlayerWidget(DesktopWidget):
                 continue
             rect = QRectF(cx + dx - rad, cy - rad, 2 * rad, 2 * rad)
             self.buttons[name] = rect
+            hov = self._hover_btn == name
             if name == "play":
+                if hov:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(fg.red(), fg.green(), fg.blue(), 46))
+                    p.drawEllipse(rect.adjusted(-3, -3, 3, 3))
                 p.setPen(Qt.NoPen)
                 p.setBrush(fg)
                 p.drawEllipse(rect)
                 self._glyph(p, name, rect.center(), QColor("#151517") if dark else QColor("white"), s["playing"])
             elif name in ("shuffle", "repeat"):
+                if hov:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(255, 255, 255, 32 if dark else 110))
+                    p.drawEllipse(rect.adjusted(-3, -3, 3, 3))
                 on = s["shuffle"] if name == "shuffle" else s["repeat"]
-                self._toggle(p, name, rect.center(), GREEN if on else dim, s["repeat"] == 1)
+                self._toggle(p, name, rect.center(), GREEN if on else (fg if hov else dim), s["repeat"] == 1)
                 if on:  # точка под включённой кнопкой, как в Spotify
                     p.setPen(Qt.NoPen)
                     p.setBrush(GREEN)
                     p.drawEllipse(QPointF(rect.center().x(), rect.bottom() + 2), 1.6, 1.6)
             else:
+                if hov:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(255, 255, 255, 34 if dark else 120))
+                    p.drawEllipse(rect.adjusted(-2, -2, 2, 2))
                 self._glyph(p, name, rect.center(), fg, s["playing"])
 
     @staticmethod
@@ -813,19 +892,28 @@ class PlayerWidget(DesktopWidget):
                 p.drawPath(path)
                 p.drawPolyline([QPointF(x + 3.5, y + y1 - 2.5), QPointF(x + 6.5, y + y1), QPointF(x + 3.5, y + y1 + 2.5)])
             return
-        path = QPainterPath()
-        path.addRoundedRect(QRectF(x - 7, y - 5, 14, 10), 3.5, 3.5)
-        p.drawPath(path)
-        p.drawPolyline([QPointF(x + 0.5, y - 7.5), QPointF(x + 3, y - 5), QPointF(x + 0.5, y - 2.5)])
+        # Open opposing repeat loop (top goes right with >, bottom goes left with <)
+        top = QPainterPath(QPointF(x - 6.6, y - 0.6))
+        top.lineTo(QPointF(x - 6.6, y - 2.3))
+        top.quadTo(QPointF(x - 6.6, y - 4.6), QPointF(x - 4.1, y - 4.6))
+        top.lineTo(QPointF(x + 5.4, y - 4.6))
+        p.drawPath(top)
+        p.drawPolyline([QPointF(x + 3.0, y - 7.0), QPointF(x + 5.7, y - 4.6), QPointF(x + 3.0, y - 2.2)])
+        bot = QPainterPath(QPointF(x + 6.6, y + 0.6))
+        bot.lineTo(QPointF(x + 6.6, y + 2.3))
+        bot.quadTo(QPointF(x + 6.6, y + 4.6), QPointF(x + 4.1, y + 4.6))
+        bot.lineTo(QPointF(x - 5.4, y + 4.6))
+        p.drawPath(bot)
+        p.drawPolyline([QPointF(x - 3.0, y + 2.2), QPointF(x - 5.7, y + 4.6), QPointF(x - 3.0, y + 7.0)])
         if one:
             p.setPen(Qt.NoPen)
             p.setBrush(color)
-            p.drawEllipse(QPointF(x, y + 0.5), 3.6, 3.6)
+            p.drawEllipse(QPointF(x, y), 3.6, 3.6)
             f = QFont("Segoe UI Semibold")
             f.setPixelSize(7)
             p.setFont(f)
             p.setPen(QColor("#0b2615"))
-            p.drawText(QRectF(x - 4, y - 3.5, 8, 8), Qt.AlignCenter, "1")
+            p.drawText(QRectF(x - 4, y - 4, 8, 8), Qt.AlignCenter, "1")
 
     @staticmethod
     def _glyph(p, name, c, color, playing):

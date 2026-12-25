@@ -801,6 +801,10 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         # обычный Qt округляет до ~15 мс и пропускает кадры. Работает, только пока мышь над виджетом и двигается
         self.hover = QTimer(self, interval=16, timeout=self.hover_tick, timerType=Qt.PreciseTimer)
         self._hover_at = None  # где курсор был при прошлом кадре света
+        self._hover_pos = None
+        self._hover_amp = 0.0
+        self._hover_target = 0.0
+        self._hover_last = 0.0
         # обои сменились — перерисовать стекло
         self.wall_timer = QTimer(self, interval=5000, timeout=self.check_wallpaper)
         self.wall_timer.start()
@@ -1060,6 +1064,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         if e.type() == QEvent.Hide and getattr(self, "_drag", None) is not None:
             self._drag = self._swipe = None
             self._decide = False
+            hide_snap_guides()
             self.jelly_release()
         # «Желе»: пока карточка пружинит, кадр — картинка виджета с искажением (jelly.py)
         if e.type() == QEvent.Paint and self._jelly_xf is not None:
@@ -1514,27 +1519,31 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             raw.drawPixmap(0, 0, chrome)
             raw.end()
 
-        # «凝光» — мягкий рассеянный свет, который идёт за курсором (у ColorOS — за пальцем)
-        if self.hover.isActive():
+        # «凝光» — мягкий рассеянный свет и реактивный блик кромки, плавно идущие за курсором
+        amp = getattr(self, "_hover_amp", 0.0)
+        if amp > 0.005:
             p = ScaledPainter(self)
             p.setRenderHint(QPainter.Antialiasing)
             card = QRectF(self.card())
             path = QPainterPath()
             path.addRoundedRect(card, RADIUS, RADIUS)
+            pos = getattr(self, "_hover_pos", None)
+            if pos is None:
+                pos = QPointF(self.mapFromGlobal(QCursor.pos())) / self.scale()
             p.setClipPath(path)
-            pos = QPointF(self.mapFromGlobal(QCursor.pos())) / self.scale()
-            # яркое пятно под курсором и мягкий спад: раньше — ровный спад от 30/255 на тёмной теме, на сочном
-            # стекле его было почти не видно («свет за курсором не работает», 05.12.2026)
             glow = QColor(glass.THEMES[self.dark]["glow"])
-            light = QRadialGradient(pos, 170)
+            glow.setAlpha(int(glow.alpha() * amp))
+            light = QRadialGradient(pos, 180)
             light.setColorAt(0, glow)
             half = QColor(glow)
-            half.setAlpha(glow.alpha() * 45 // 100)
-            light.setColorAt(0.4, half)
+            half.setAlpha(glow.alpha() * 42 // 100)
+            light.setColorAt(0.42, half)
             light.setColorAt(1, QColor(255, 255, 255, 0))
             p.fillRect(card, light)
             p.setClipping(False)
             self._rim(p, card)  # кромка — поверх света
+            if self.keep_bottom:
+                skins.specular_rim(p, path, card, pos, amp, bool(self.dark), radius=210.0)
             p.end()
         chip = getattr(self, "head_chip", None)
         if chip:  # плашка в шапке у виджетов из подписей Qt («Погода», «Дела») — та же, что у рисованных (kit.chip)
@@ -1673,6 +1682,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
                     p.drawImage(0, 0, self.shadow_img)
                 self._glow(p, card)
                 p.drawImage(card.topLeft(), self.glass_img)
+                self._grain(p, card)
                 self._rim(p, card)
                 p.end()
                 return None
@@ -1691,10 +1701,21 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             self._glow(p, card)
             if glass_ok:
                 p.drawImage(card.topLeft(), self.glass_img)
+                self._grain(p, card)
             self._rim(p, card)
             p.end()
             self._chrome_pix = pix
         return self._chrome_pix
+
+    def _grain(self, p, card):
+        """Fine optical frosted micro-grain clipped to the glass card (cached in _chrome)."""
+        p.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(card, RADIUS, RADIUS)
+        p.setClipPath(clip)
+        p.setOpacity(0.42 if self.dark else 0.22)
+        p.drawTiledPixmap(card, skins.grain_pixmap())
+        p.restore()
 
     def paint_layer(self, key, draw):
         """Содержимое виджета поверх стекла (кольца, подписи, кнопки) — готовой картинкой, пока key тот же.
@@ -1801,21 +1822,50 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             self.showNormal()
 
     def hover_tick(self):
-        """Свет за курсором: перерисовать, только если курсор сдвинулся (раньше — 30 раз в секунду весь
-        виджет, даже когда мышь просто лежит над ним)."""
-        at = QCursor.pos()
-        if at != self._hover_at:
-            self._hover_at = at
+        """Свет за курсором и реактивный блик кромки: плавное появление/затухание, без лишних кадров в покое."""
+        now = time.monotonic()
+        dt = min(0.06, max(0.001, now - getattr(self, "_hover_last", now)))
+        self._hover_last = now
+        target = getattr(self, "_hover_target", 0.0)
+        amp = getattr(self, "_hover_amp", 0.0)
+        moved = False
+        if target > 0.0:
+            at = QCursor.pos()
+            if at != self._hover_at:
+                self._hover_at = at
+                self._hover_pos = QPointF(self.mapFromGlobal(at)) / self.scale()
+                moved = True
+        step = dt / (0.16 if target > amp else 0.24)
+        new_amp = min(target, amp + step) if target > amp else max(target, amp - step)
+        changed = abs(new_amp - amp) > 1e-4
+        self._hover_amp = new_amp
+        if target <= 0.0 and new_amp <= 0.005:
+            self._hover_amp = 0.0
+            self.hover.stop()
+            self.update()
+            return
+        if changed or moved:
             self.update()
 
     def enterEvent(self, event):
         self._hover_at = None
-        self.hover.start()
+        self._hover_target = 1.0
+        self._hover_last = time.monotonic()
+        self._hover_pos = QPointF(self.mapFromGlobal(QCursor.pos())) / self.scale()
+        if not self.hover.isActive():
+            self.hover.start()
         self.jelly_kick()
 
     def leaveEvent(self, event):
-        self.hover.stop()
-        self.update()
+        self._hover_target = 0.0
+        self._hover_last = time.monotonic()
+        if getattr(self, "_hover_amp", 0.0) > 0.005:
+            if not self.hover.isActive():
+                self.hover.start()
+        else:
+            self._hover_amp = 0.0
+            self.hover.stop()
+            self.update()
 
     # ---------- мышь и меню ----------
 
@@ -1898,35 +1948,79 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             if not self._moved and (event.globalPosition().toPoint() - self._press[0]).manhattanLength() < 5:
                 return
             self._moved = True
-            self.move(pos if event.modifiers() & Qt.AltModifier else self.snap(pos))  # Alt — без магнита
+            if event.modifiers() & Qt.AltModifier:
+                hide_snap_guides()
+                self.move(pos)
+            else:
+                self.move(self.snap(pos, guides=True))  # Alt — без магнита
 
-    def snap(self, pos):
+    def snap(self, pos, guides=False):
         """Магнит: край карточки липнет к краю экрана и к соседним виджетам (с ровным зазором)."""
         if not config.section("app").get("snap", True):  # «Магнит» выключен в каталоге
+            if guides:
+                hide_snap_guides()
             return pos
         # два прохода: прилип сбоку — и уже с этого места выровнять верх/низ по соседу (иначе отпустил в 13–14 px
         # от соседа — встал вплотную, но на пару точек выше или ниже него)
-        first = self._snap_once(pos)
-        return self._snap_once(first) if first != pos else first
+        first, lines = self._snap_once(pos, collect=guides)
+        if first != pos:
+            final, lines2 = self._snap_once(first, collect=guides)
+            lines = lines2 if final != first else lines
+        else:
+            final = first
+        if guides:
+            if lines:
+                card = self.card_on_screen(final)
+                scr = QGuiApplication.screenAt(card.center()) or QGuiApplication.primaryScreen()
+                show_snap_guides(scr, lines)
+            else:
+                hide_snap_guides()
+        return final
 
-    def _snap_once(self, pos):
+    def _snap_once(self, pos, collect=False):
         card = self.card_on_screen(pos)
         screen = QGuiApplication.screenAt(card.center()) or QGuiApplication.primaryScreen()
         g = screen.availableGeometry()
-        xs = [g.left() + GAP - card.left(), g.right() - GAP - card.right()]
-        ys = [g.top() + GAP - card.top(), g.bottom() - GAP - card.bottom()]
+        # Candidates: (delta, guide_tuple)
+        xs = [
+            (g.left() + GAP - card.left(), ("v", g.left() + GAP, card.top() - 20, card.bottom() + 20)),
+            (g.right() - GAP - card.right(), ("v", g.right() - GAP, card.top() - 20, card.bottom() + 20)),
+        ]
+        ys = [
+            (g.top() + GAP - card.top(), ("h", g.top() + GAP, card.left() - 20, card.right() + 20)),
+            (g.bottom() - GAP - card.bottom(), ("h", g.bottom() - GAP, card.left() - 20, card.right() + 20)),
+        ]
         for w in activity.widgets():
             if w is self or not w.keep_bottom or not w.isVisible():
                 continue
             o = w.card_on_screen()
             if o.top() - SNAP_DIST < card.bottom() and card.top() < o.bottom() + SNAP_DIST:  # рядом по высоте
-                xs += [o.right() + GAP - card.left(), o.left() - GAP - card.right(),
-                       o.left() - card.left(), o.right() - card.right()]
+                y0, y1 = min(card.top(), o.top()) - 10, max(card.bottom(), o.bottom()) + 10
+                xs += [
+                    (o.right() + GAP - card.left(), ("v", o.right() + GAP / 2, y0, y1)),
+                    (o.left() - GAP - card.right(), ("v", o.left() - GAP / 2, y0, y1)),
+                    (o.left() - card.left(), ("v", o.left(), y0, y1)),
+                    (o.right() - card.right(), ("v", o.right(), y0, y1)),
+                ]
             if o.left() - SNAP_DIST < card.right() and card.left() < o.right() + SNAP_DIST:  # рядом по ширине
-                ys += [o.bottom() + GAP - card.top(), o.top() - GAP - card.bottom(),
-                       o.top() - card.top(), o.bottom() - card.bottom()]
-        dx, dy = min(xs, key=abs), min(ys, key=abs)
-        return pos + QPoint(dx if abs(dx) <= SNAP_DIST else 0, dy if abs(dy) <= SNAP_DIST else 0)
+                x0, x1 = min(card.left(), o.left()) - 10, max(card.right(), o.right()) + 10
+                ys += [
+                    (o.bottom() + GAP - card.top(), ("h", o.bottom() + GAP / 2, x0, x1)),
+                    (o.top() - GAP - card.bottom(), ("h", o.top() - GAP / 2, x0, x1)),
+                    (o.top() - card.top(), ("h", o.top(), x0, x1)),
+                    (o.bottom() - card.bottom(), ("h", o.bottom(), x0, x1)),
+                ]
+        bx, gx = min(xs, key=lambda item: abs(item[0]))
+        by, gy = min(ys, key=lambda item: abs(item[0]))
+        dx = bx if abs(bx) <= SNAP_DIST else 0
+        dy = by if abs(by) <= SNAP_DIST else 0
+        lines = []
+        if collect:
+            if abs(bx) <= SNAP_DIST:
+                lines.append(gx)
+            if abs(by) <= SNAP_DIST:
+                lines.append(gy)
+        return pos + QPoint(dx, dy), lines
 
     def mouseReleaseEvent(self, event):
         if event.button() != Qt.LeftButton:
@@ -1944,6 +2038,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             return
         if self._drag is not None:
             self._drag = None
+            hide_snap_guides()
             start, local = getattr(self, "_press", (None, None))
             if not self._moved and start is not None and (event.globalPosition().toPoint() - start).manhattanLength() < 5:
                 self.tap(local)  # не тащили — это нажатие
@@ -2027,6 +2122,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
     def closeEvent(self, event):
         self.placed = False
         self._drag = None
+        hide_snap_guides()
         self.hover.stop()
         self.wall_timer.stop()
         activity._widgets = None
@@ -2040,3 +2136,76 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         if self.on_closed:
             self.on_closed(self)
         super().closeEvent(event)
+
+
+class SnapGuides(QWidget):
+    """Luminous magnetic alignment guide lines shown while dragging a widget."""
+
+    widget_overlay = True
+
+    def __init__(self):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint
+                         | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.lines = []
+        self._origin = QPoint(0, 0)
+
+    def show_lines(self, screen, lines):
+        if screen is None or not lines:
+            self.hide()
+            return
+        g = screen.geometry()
+        if self.geometry() != g:
+            self.setGeometry(g)
+        self._origin = g.topLeft()
+        self.lines = list(lines)
+        if not self.isVisible():
+            self.show()
+            activity.set_capture(int(self.winId()))
+        self.update()
+
+    def paintEvent(self, event):
+        if not self.lines:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        ox, oy = self._origin.x(), self._origin.y()
+        acc = QColor(skins.ACCENT2)
+        glow = QColor(skins.ACCENT)
+        glow.setAlpha(95)
+        core = QColor(acc)
+        core.setAlpha(230)
+        for kind, pos, a, b in self.lines:
+            if kind == "v":
+                p1, p2 = QPointF(pos - ox, a - oy), QPointF(pos - ox, b - oy)
+            else:
+                p1, p2 = QPointF(a - ox, pos - oy), QPointF(b - ox, pos - oy)
+            p.setPen(QPen(glow, 5.0, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(p1, p2)
+            p.setPen(QPen(core, 1.3, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(p1, p2)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 255, 255, 225))
+            for pt in (p1, p2):
+                p.drawEllipse(pt, 2.2, 2.2)
+        p.end()
+
+
+_snap_guides = None
+
+
+def show_snap_guides(screen, lines):
+    global _snap_guides
+    if QApplication.closingDown() or not lines:
+        hide_snap_guides()
+        return
+    if _snap_guides is None:
+        _snap_guides = SnapGuides()
+    _snap_guides.show_lines(screen, lines)
+
+
+def hide_snap_guides():
+    if _snap_guides is not None and _snap_guides.isVisible():
+        _snap_guides.lines = []
+        _snap_guides.hide()

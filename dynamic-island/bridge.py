@@ -223,6 +223,112 @@ class Widgets:
             return None  # пусто или старое (прогноз мог уже сбыться)
         return alert
 
+    def hoversage_quota(self, agent):
+        """Cached primary quota bar for an AI agent from %APPDATA%\\Hoversage\\last_good.json.
+        Returns dict(label, shown, used, reset, remaining, name) or None."""
+        if not agent:
+            return None
+        now = time.monotonic()
+        if now - getattr(self, "_hs_checked", -1e9) > 3.0:
+            self._hs_checked = now
+            base = None
+            for env in ("APPDATA", "LOCALAPPDATA"):
+                d = os.environ.get(env)
+                if d and os.path.isfile(os.path.join(d, "Hoversage", "last_good.json")):
+                    base = os.path.join(d, "Hoversage")
+                    break
+            if not base:
+                self._hs_cache = None
+            else:
+                path = os.path.join(base, "last_good.json")
+                cfg_path = os.path.join(base, "config.json")
+                try:
+                    sig = (os.path.getmtime(path), os.path.getmtime(cfg_path) if os.path.isfile(cfg_path) else 0)
+                    if sig != getattr(self, "_hs_sig", None):
+                        with open(path, encoding="utf-8-sig") as f:
+                            raw = json.load(f)
+                        cfg = {}
+                        if os.path.isfile(cfg_path):
+                            try:
+                                with open(cfg_path, encoding="utf-8-sig") as f:
+                                    c = json.load(f)
+                                if isinstance(c, dict):
+                                    cfg = c
+                            except (OSError, ValueError):
+                                pass
+                        self._hs_sig = sig
+                        self._hs_cache = (raw, cfg)
+                except ValueError:
+                    self._hs_sig = None
+                    self._hs_cache = None
+                except OSError:
+                    pass
+        cached = getattr(self, "_hs_cache", None)
+        if not cached:
+            return None
+        raw, cfg = cached
+        snaps = []
+        if isinstance(raw, dict):
+            if isinstance(raw.get("providers"), list):
+                snaps = [p for p in raw["providers"] if isinstance(p, dict)]
+            else:
+                snaps = [v for v in raw.values() if isinstance(v, dict) and v.get("id")]
+        elif isinstance(raw, list):
+            snaps = [p for p in raw if isinstance(p, dict)]
+        want = str(agent).lower()
+        def _match_id(s):
+            pid = str(s.get("id") or "").lower()
+            return pid == want or pid.startswith(want + "_") or pid.startswith(want + ":")
+        matches = [s for s in snaps if _match_id(s)
+                   and str(s.get("status") or "").lower() in ("connected", "rate_limited")]
+        if not matches:
+            return None
+        # Prefer primary account (no account_id) or first connected match with quota bars
+        matches.sort(key=lambda s: (0 if not s.get("account_id") else 1, str(s.get("name") or "")))
+        snap = next((s for s in matches if isinstance(s.get("bars"), list) and s["bars"]), matches[0])
+        bars = [b for b in (snap.get("bars") or []) if isinstance(b, dict)]
+        if not bars:
+            return None
+        bar = bars[0]
+        try:
+            used = float(bar.get("used_percent") or 0.0)
+        except (TypeError, ValueError):
+            return None
+        if used != used:
+            return None
+        show_rem = str(cfg.get("percent_display") or "remaining").lower() != "used"
+        shown = max(0.0, min(100.0, 100.0 - used)) if show_rem else max(0.0, min(100.0, used))
+        reset = ""
+        resets_at = bar.get("resets_at")
+        if isinstance(resets_at, str) and resets_at.strip():
+            from datetime import datetime, timezone
+            txt = resets_at.strip()
+            if txt.endswith("Z"):
+                txt = txt[:-1] + "+00:00"
+            try:
+                dt = datetime.fromisoformat(txt)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                secs = int((dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds())
+                if secs <= 0:
+                    reset = "now"
+                elif secs < 3600:
+                    reset = f"{max(1, secs // 60)}m"
+                elif secs < 86400:
+                    reset = f"{secs // 3600}h {(secs % 3600) // 60}m"
+                else:
+                    reset = f"{secs // 86400}d {(secs % 86400) // 3600}h"
+            except (ValueError, OverflowError):
+                pass
+        return {
+            "label": str(bar.get("label") or ""),
+            "shown": shown,
+            "used": max(0.0, min(100.0, used)),
+            "reset": reset,
+            "remaining": show_rem,
+            "name": str(snap.get("name") or agent),
+        }
+
 
 widgets = Widgets()
 

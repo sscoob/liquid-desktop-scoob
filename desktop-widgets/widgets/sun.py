@@ -6,13 +6,14 @@ import threading
 from datetime import datetime, timedelta, timezone
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
 
 import icons
-from core import DesktopWidget, config, grid
+from core import DesktopWidget, RADIUS, config, grid
 from widgets.weather import find_places, get_json
 
-ORANGE, GOLD = QColor("#ff9f1c"), QColor("#ffd54a")
+ORANGE, GOLD, CORAL = QColor("#ff9f1c"), QColor("#ffd54a"), QColor("#ff6b4a")
+TWILIGHT = QColor("#6366f1")
 
 
 def fetch_sun(place):
@@ -103,43 +104,135 @@ class SunWidget(DesktopWidget):
             self._compact(p, r, rise, set_, fg, dim)
             return
 
-        # дуга: полуэллипс от восхода (слева) до заката (справа)
+        # дуга: полуэллипс от восхода (слева) до заката (справа) + атмосферное свечение неба
         base = r.bottom() - 34
-        arc = QRectF(r.left() + 20, base - (r.height() - 70), r.width() - 40, 2 * (r.height() - 70))
+        arc_h = r.height() - 68
+        arc = QRectF(r.left() + 18, base - arc_h, r.width() - 36, 2 * arc_h)
+        daytime = 0 < frac < 1
+
+        # Atmospheric sky fill under the solar dome
+        dome = QPainterPath()
+        dome.moveTo(arc.left(), base)
+        dome.arcTo(arc, 180, -180)
+        dome.closeSubpath()
+        sky = QLinearGradient(0, arc.top(), 0, base)
+        if daytime:
+            sky.setColorAt(0.0, QColor(255, 196, 82, 56 if dark else 68))
+            sky.setColorAt(0.55, QColor(255, 145, 58, 26 if dark else 34))
+            sky.setColorAt(1.0, QColor(255, 120, 48, 4))
+        else:
+            sky.setColorAt(0.0, QColor(99, 102, 241, 48 if dark else 40))
+            sky.setColorAt(0.65, QColor(59, 130, 246, 18 if dark else 16))
+            sky.setColorAt(1.0, QColor(30, 41, 59, 0))
+        p.setPen(Qt.NoPen)
+        p.setBrush(sky)
+        p.drawPath(dome)
+
+        # Delicate night stars inside dome when sun is below horizon
+        if not daytime:
+            p.setBrush(QColor(225, 235, 255, 150 if dark else 110))
+            for sx, sy, sr in ((0.22, 0.62, 1.3), (0.34, 0.34, 1.0), (0.64, 0.28, 1.4),
+                               (0.76, 0.54, 1.1), (0.48, 0.22, 0.9), (0.82, 0.72, 1.0)):
+                p.drawEllipse(QPointF(arc.left() + arc.width() * sx, arc.top() + arc_h * sy), sr, sr)
+
         track = QColor(fg)
-        track.setAlpha(60)
-        p.setPen(QPen(track, 2, Qt.DashLine))
+        track.setAlpha(55)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(track, 1.8, Qt.DashLine))
         p.drawArc(arc, 0, 180 * 16)
-        p.setPen(QPen(track, 1))
+
+        # Horizon line with warm/cool fade
+        hgrad = QLinearGradient(r.left(), base, r.right(), base)
+        hc = QColor(GOLD if daytime else TWILIGHT)
+        hgrad.setColorAt(0.0, QColor(hc.red(), hc.green(), hc.blue(), 35))
+        hgrad.setColorAt(0.5, QColor(hc.red(), hc.green(), hc.blue(), 120 if dark else 95))
+        hgrad.setColorAt(1.0, QColor(hc.red(), hc.green(), hc.blue(), 35))
+        p.setPen(QPen(hgrad, 1.2))
         p.drawLine(QPointF(r.left(), base), QPointF(r.right(), base))
-        if 0 < frac < 1:  # пройденная часть дня — тёплым цветом
+
+        if daytime:  # пройденная часть дня — светящаяся золотая дуга и сияющее солнце
             grad = QLinearGradient(arc.left(), 0, arc.right(), 0)
-            grad.setColorAt(0, ORANGE)
-            grad.setColorAt(1, GOLD)
-            p.setPen(QPen(grad, 3, Qt.SolidLine, Qt.RoundCap))
+            grad.setColorAt(0.0, CORAL)
+            grad.setColorAt(0.45, ORANGE)
+            grad.setColorAt(1.0, GOLD)
+            glow_pen = QColor(GOLD)
+            glow_pen.setAlpha(64)
+            p.setPen(QPen(glow_pen, 8.0, Qt.SolidLine, Qt.RoundCap))
+            p.drawArc(arc, 180 * 16, int(-frac * 180 * 16))
+            p.setPen(QPen(grad, 3.0, Qt.SolidLine, Qt.RoundCap))
             p.drawArc(arc, 180 * 16, int(-frac * 180 * 16))
             a = math.pi * (1 - frac)
             pos = QPointF(arc.center().x() + math.cos(a) * arc.width() / 2,
                           arc.center().y() - math.sin(a) * arc.height() / 2)
-            p.drawPixmap(pos - QPointF(13, 13), icons.pixmap("sun", 26))
+            # Subtle vertical light drop to horizon
+            beam = QLinearGradient(pos.x(), pos.y(), pos.x(), base)
+            beam.setColorAt(0.0, QColor(255, 215, 90, 95))
+            beam.setColorAt(1.0, QColor(255, 215, 90, 0))
+            p.setPen(QPen(beam, 1.4))
+            p.drawLine(pos, QPointF(pos.x(), base))
+            # Multi-layer solar corona + bright core
+            p.setPen(Qt.NoPen)
+            corona = QRadialGradient(pos, 22.0)
+            corona.setColorAt(0.0, QColor(255, 240, 170, 210))
+            corona.setColorAt(0.35, QColor(255, 195, 65, 115))
+            corona.setColorAt(0.7, QColor(255, 150, 40, 36))
+            corona.setColorAt(1.0, QColor(255, 150, 40, 0))
+            p.setBrush(corona)
+            p.drawEllipse(pos, 22.0, 22.0)
+            p.setBrush(QColor("#ffd859"))
+            p.drawEllipse(pos, 7.2, 7.2)
+            p.setBrush(QColor("#fffbeb"))
+            p.drawEllipse(pos, 4.2, 4.2)
         else:
-            p.drawPixmap(QPointF(arc.center().x() - 13, base - 40), icons.pixmap("moon", 26))
+            mpos = QPointF(arc.center().x(), base - arc_h * 0.52)
+            p.setPen(Qt.NoPen)
+            mg = QRadialGradient(mpos, 20.0)
+            mg.setColorAt(0.0, QColor(186, 210, 255, 130))
+            mg.setColorAt(0.5, QColor(129, 140, 248, 45))
+            mg.setColorAt(1.0, QColor(129, 140, 248, 0))
+            p.setBrush(mg)
+            p.drawEllipse(mpos, 20.0, 20.0)
+            p.drawPixmap(mpos - QPointF(12, 12), icons.pixmap("moon", 24))
 
-        small = QFont("Segoe UI Semibold")
+        # Horizon sunrise / sunset anchor dots
+        p.setPen(Qt.NoPen)
+        p.setBrush(CORAL if daytime else TWILIGHT)
+        p.drawEllipse(QPointF(arc.left(), base), 3.0, 3.0)
+        p.setBrush(GOLD if daytime else TWILIGHT)
+        p.drawEllipse(QPointF(arc.right(), base), 3.0, 3.0)
+
+        small = QFont("Bahnschrift SemiBold")
         small.setPixelSize(13)
-        p.setFont(small)
+        sub_f = QFont("Segoe UI")
+        sub_f.setPixelSize(10)
         for x, align, label, t in ((r.left(), Qt.AlignLeft, tr("восход"), rise), (r.right() - 120, Qt.AlignRight,
                                                                             tr("закат"), set_)):
+            p.setFont(small)
             p.setPen(fg)
             p.drawText(QRectF(x, base + 4, 120, 16), align | Qt.AlignVCenter, t.strftime("%H:%M"))
+            p.setFont(sub_f)
             p.setPen(dim)
-            p.setFont(QFont("Segoe UI", 8))
-            p.drawText(QRectF(x, base + 18, 120, 14), align | Qt.AlignVCenter, label)
-            p.setFont(small)
+            p.drawText(QRectF(x, base + 19, 120, 14), align | Qt.AlignVCenter, label)
+
+        # Center status: remaining time to sunset/sunrise or daylight length
         length = set_ - rise
-        h, m = divmod(int(length.total_seconds() // 60), 60)
+        lh, lm = divmod(int(length.total_seconds() // 60), 60)
+        if daytime:
+            rem_m = max(1, int((set_ - now).total_seconds() // 60))
+            rh, rm = divmod(rem_m, 60)
+            sub_txt = tr("до заката {} ч {} мин").format(rh, rm) if rh else tr("до заката {} мин").format(rm)
+        else:
+            next_rise = datetime.fromisoformat(self.data["daily"]["sunrise"][1]) if now >= set_ and len(self.data["daily"]["sunrise"]) > 1 else rise
+            rem_m = max(1, int((next_rise - now).total_seconds() // 60))
+            rh, rm = divmod(rem_m, 60)
+            sub_txt = tr("до восхода {} ч {} мин").format(rh, rm) if rh else tr("до восхода {} мин").format(rm)
+        p.setFont(QFont("Segoe UI Semibold", 8))
+        p.setPen(GOLD if daytime and dark else ORANGE if daytime else dim)
+        p.drawText(QRectF(r.left() + 56, base + 4, r.width() - 112, 16), Qt.AlignHCenter | Qt.AlignVCenter, sub_txt)
+        p.setFont(sub_f)
         p.setPen(dim)
-        p.drawText(QRectF(r.left(), base + 4, r.width(), 16), Qt.AlignHCenter | Qt.AlignVCenter, tr("день {} ч {} мин").format(h, m))
+        p.drawText(QRectF(r.left() + 56, base + 19, r.width() - 112, 14), Qt.AlignHCenter | Qt.AlignVCenter,
+                   tr("день {} ч {} мин").format(lh, lm))
 
     def _compact(self, p, r, rise, set_, fg, dim):
         """Вид «Коротко» (1×1): восход и закат столбиком — значок, крупное время, подпись; внизу длина дня."""
