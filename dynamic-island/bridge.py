@@ -8,12 +8,91 @@ import applog
 import ipc
 import json
 import os
+import shutil
+import subprocess
 import time
 
 from lang import find_widgets_dir
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 SERVER = "LiquidDesktopScoob-Widgets"  # окно-сервер виджетов (main.py виджетов)
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+HOVERSAGE_REPO_EXE = r"C:\Documents\Github Repos\My Projects\hoversage\target\release\hoversage.exe"
+_HS_PROVIDER_ORDER = (
+    "claude", "codex", "antigravity", "copilot", "gemini_cli", "kiro", "cline",
+    "mistral_vibe", "opencode", "kilo", "cursor", "openrouter", "deepseek",
+    "roo_code", "moonshot", "siliconflow", "zai", "synthetic", "novita",
+    "venice", "nanogpt", "chutes", "minimax", "requesty", "hyperbolic",
+)
+_HS_RANK = {pid: i for i, pid in enumerate(_HS_PROVIDER_ORDER)}
+_HS_ACCENTS = {
+    "sage": "#10e88a", "cyan": "#22d3ee", "cobalt": "#60a5fa",
+    "amber": "#f59e0b", "coral": "#fb7185", "mono": "#e4e4ea",
+}
+
+
+def _fmt_tokens(count):
+    try:
+        n = max(0, int(count or 0))
+    except (TypeError, ValueError, OverflowError):
+        return "0"
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.1f}B"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+
+def _fmt_reset(resets_at):
+    if not isinstance(resets_at, str) or not resets_at.strip():
+        return ""
+    from datetime import datetime, timezone
+    txt = resets_at.strip()
+    if txt.endswith("Z"):
+        txt = txt[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(txt)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        secs = int((dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds())
+    except (ValueError, OverflowError):
+        return ""
+    if secs <= 0:
+        return "now"
+    if secs < 3600:
+        return f"{max(1, secs // 60)}m"
+    if secs < 86400:
+        return f"{secs // 3600}h {(secs % 3600) // 60}m"
+    return f"{secs // 86400}d {(secs % 86400) // 3600}h"
+
+
+def find_hoversage_exe():
+    local = os.environ.get("LOCALAPPDATA", "")
+    candidates = []
+    if local:
+        candidates.append(os.path.join(local, "Programs", "Hoversage", "hoversage.exe"))
+    candidates.append(HOVERSAGE_REPO_EXE)
+    which = shutil.which("hoversage")
+    if which:
+        candidates.append(which)
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def open_hoversage():
+    exe = find_hoversage_exe()
+    if not exe:
+        return False
+    try:
+        subprocess.Popen([exe, "--open"], creationflags=NO_WINDOW)
+        return True
+    except OSError as err:
+        applog.error("bridge.open_hoversage", err)
+        return False
 
 
 
@@ -223,11 +302,8 @@ class Widgets:
             return None  # пусто или старое (прогноз мог уже сбыться)
         return alert
 
-    def hoversage_quota(self, agent):
-        """Cached primary quota bar for an AI agent from %APPDATA%\\Hoversage\\last_good.json.
-        Returns dict(label, shown, used, reset, remaining, name) or None."""
-        if not agent:
-            return None
+    def _load_hoversage(self):
+        """Cached reader for %APPDATA%\\Hoversage (last_good.json, config.json, daily_tokens.json)."""
         now = time.monotonic()
         if now - getattr(self, "_hs_checked", -1e9) > 3.0:
             self._hs_checked = now
@@ -239,11 +315,17 @@ class Widgets:
                     break
             if not base:
                 self._hs_cache = None
+                self._hs_sig = None
             else:
                 path = os.path.join(base, "last_good.json")
                 cfg_path = os.path.join(base, "config.json")
+                daily_path = os.path.join(base, "daily_tokens.json")
                 try:
-                    sig = (os.path.getmtime(path), os.path.getmtime(cfg_path) if os.path.isfile(cfg_path) else 0)
+                    sig = (
+                        os.path.getmtime(path),
+                        os.path.getmtime(cfg_path) if os.path.isfile(cfg_path) else 0,
+                        os.path.getmtime(daily_path) if os.path.isfile(daily_path) else 0,
+                    )
                     if sig != getattr(self, "_hs_sig", None):
                         with open(path, encoding="utf-8-sig") as f:
                             raw = json.load(f)
@@ -256,34 +338,54 @@ class Widgets:
                                     cfg = c
                             except (OSError, ValueError):
                                 pass
+                        daily = {}
+                        if os.path.isfile(daily_path):
+                            try:
+                                with open(daily_path, encoding="utf-8-sig") as f:
+                                    d_json = json.load(f)
+                                if isinstance(d_json, dict):
+                                    daily = d_json
+                            except (OSError, ValueError):
+                                pass
                         self._hs_sig = sig
-                        self._hs_cache = (raw, cfg)
+                        self._hs_cache = (raw, cfg, daily)
                 except ValueError:
                     self._hs_sig = None
                     self._hs_cache = None
                 except OSError:
                     pass
-        cached = getattr(self, "_hs_cache", None)
-        if not cached:
-            return None
-        raw, cfg = cached
-        snaps = []
+        return getattr(self, "_hs_cache", None)
+
+    @staticmethod
+    def _hs_snaps(raw):
         if isinstance(raw, dict):
             if isinstance(raw.get("providers"), list):
-                snaps = [p for p in raw["providers"] if isinstance(p, dict)]
-            else:
-                snaps = [v for v in raw.values() if isinstance(v, dict) and v.get("id")]
-        elif isinstance(raw, list):
-            snaps = [p for p in raw if isinstance(p, dict)]
+                return [p for p in raw["providers"] if isinstance(p, dict)]
+            return [v for v in raw.values() if isinstance(v, dict) and v.get("id")]
+        if isinstance(raw, list):
+            return [p for p in raw if isinstance(p, dict)]
+        return []
+
+    def hoversage_quota(self, agent):
+        """Cached primary quota bar for an AI agent from %APPDATA%\\Hoversage\\last_good.json.
+        Returns dict(label, shown, used, reset, remaining, name) or None."""
+        if not agent:
+            return None
+        cached = self._load_hoversage()
+        if not cached:
+            return None
+        raw, cfg, _ = cached
+        snaps = self._hs_snaps(raw)
         want = str(agent).lower()
+
         def _match_id(s):
             pid = str(s.get("id") or "").lower()
             return pid == want or pid.startswith(want + "_") or pid.startswith(want + ":")
+
         matches = [s for s in snaps if _match_id(s)
                    and str(s.get("status") or "").lower() in ("connected", "rate_limited")]
         if not matches:
             return None
-        # Prefer primary account (no account_id) or first connected match with quota bars
         matches.sort(key=lambda s: (0 if not s.get("account_id") else 1, str(s.get("name") or "")))
         snap = next((s for s in matches if isinstance(s.get("bars"), list) and s["bars"]), matches[0])
         bars = [b for b in (snap.get("bars") or []) if isinstance(b, dict)]
@@ -298,35 +400,124 @@ class Widgets:
             return None
         show_rem = str(cfg.get("percent_display") or "remaining").lower() != "used"
         shown = max(0.0, min(100.0, 100.0 - used)) if show_rem else max(0.0, min(100.0, used))
-        reset = ""
-        resets_at = bar.get("resets_at")
-        if isinstance(resets_at, str) and resets_at.strip():
-            from datetime import datetime, timezone
-            txt = resets_at.strip()
-            if txt.endswith("Z"):
-                txt = txt[:-1] + "+00:00"
-            try:
-                dt = datetime.fromisoformat(txt)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                secs = int((dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds())
-                if secs <= 0:
-                    reset = "now"
-                elif secs < 3600:
-                    reset = f"{max(1, secs // 60)}m"
-                elif secs < 86400:
-                    reset = f"{secs // 3600}h {(secs % 3600) // 60}m"
-                else:
-                    reset = f"{secs // 86400}d {(secs % 86400) // 3600}h"
-            except (ValueError, OverflowError):
-                pass
         return {
             "label": str(bar.get("label") or ""),
             "shown": shown,
             "used": max(0.0, min(100.0, used)),
-            "reset": reset,
+            "reset": _fmt_reset(bar.get("resets_at")),
             "remaining": show_rem,
             "name": str(snap.get("name") or agent),
+        }
+
+    def hoversage_summary(self):
+        """Live Hoversage overview for Dynamic Island drop, expanded card, and quota alerts."""
+        cached = self._load_hoversage()
+        if not cached:
+            return None
+        raw, cfg, daily = cached
+        snaps = self._hs_snaps(raw)
+        hidden = {str(k).lower() for k in (cfg.get("hidden_providers") or []) if isinstance(k, str)}
+        hidden_accts = {str(k).lower() for k in (cfg.get("hidden_accounts") or []) if isinstance(k, str)}
+        nicks = cfg.get("account_nicknames") if isinstance(cfg.get("account_nicknames"), dict) else {}
+        show_rem = str(cfg.get("percent_display") or "remaining").lower() != "used"
+        accent = _HS_ACCENTS.get(str(cfg.get("accent") or "sage").lower(), "#10e88a")
+
+        live = []
+        today_tokens = 0
+        alerts = []
+        min_rem = 100.0
+        max_used = 0.0
+
+        for s in snaps:
+            pid = str(s.get("id") or "").strip()
+            aid = str(s.get("account_id") or "").strip()
+            key = f"{pid}:{aid}" if aid else pid
+            if not pid or pid.lower() in hidden or key.lower() in hidden_accts:
+                continue
+            status = str(s.get("status") or "").lower()
+            if status not in ("connected", "rate_limited"):
+                continue
+            lt = s.get("local_tokens")
+            if isinstance(lt, dict):
+                try:
+                    today_tokens += max(0, int(lt.get("today_tokens") or 0))
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            bars = [b for b in (s.get("bars") or []) if isinstance(b, dict)]
+            bar_entry = None
+            for b in bars:
+                try:
+                    u = float(b.get("used_percent") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if u != u:
+                    continue
+                u = max(0.0, min(100.0, u))
+                if bar_entry is None or u > bar_entry["used"]:
+                    bar_entry = {
+                        "label": str(b.get("label") or ""),
+                        "used": u,
+                        "shown": (100.0 - u) if show_rem else u,
+                        "reset": _fmt_reset(b.get("resets_at")),
+                        "resets_at": str(b.get("resets_at") or ""),
+                    }
+            name = str(nicks.get(key) or s.get("name") or s.get("account_label") or pid).strip()
+            entry = {
+                "key": key,
+                "id": pid,
+                "name": name,
+                "status": status,
+                "label": bar_entry["label"] if bar_entry else "",
+                "used": bar_entry["used"] if bar_entry else 0.0,
+                "shown": bar_entry["shown"] if bar_entry else (100.0 if show_rem else 0.0),
+                "reset": bar_entry["reset"] if bar_entry else "",
+                "remaining": show_rem,
+                "has_bar": bar_entry is not None,
+            }
+            live.append(entry)
+            if bar_entry is not None:
+                min_rem = min(min_rem, 100.0 - bar_entry["used"])
+                max_used = max(max_used, bar_entry["used"])
+                if status == "rate_limited" or bar_entry["used"] >= 90.0:
+                    alerts.append({
+                        "fp": f"{key}|{bar_entry['label']}|{bar_entry['resets_at']}|{'lim' if status == 'rate_limited' or bar_entry['used'] >= 95.0 else 'low'}",
+                        "key": key,
+                        "name": name,
+                        "label": bar_entry["label"],
+                        "used": bar_entry["used"],
+                        "shown": bar_entry["shown"],
+                        "reset": bar_entry["reset"],
+                        "remaining": show_rem,
+                        "status": status,
+                    })
+
+        if not live:
+            return None
+        if today_tokens == 0 and isinstance(daily.get("days"), dict):
+            today_key = time.strftime("%Y-%m-%d")
+            try:
+                today_tokens = max(0, int(daily["days"].get(today_key) or 0))
+            except (TypeError, ValueError, OverflowError):
+                today_tokens = 0
+
+        # Prioritize active/hot quota bars first, then canonical Hoversage order.
+        with_bars = [p for p in live if p["has_bar"]]
+        with_bars.sort(key=lambda p: (
+            0 if p["status"] == "rate_limited" else 1,
+            -round(p["used"], 1) if p["used"] > 0.5 else 0.0,
+            _HS_RANK.get(p["id"].lower(), 999),
+            p["name"].lower(),
+        ))
+        return {
+            "live_count": len(live),
+            "today_tokens": today_tokens,
+            "today_text": _fmt_tokens(today_tokens),
+            "accent": accent,
+            "remaining": show_rem,
+            "min_remaining": min_rem,
+            "max_used": max_used,
+            "providers": with_bars[:3],
+            "alerts": alerts,
         }
 
 

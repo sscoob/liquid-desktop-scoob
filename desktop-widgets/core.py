@@ -1158,7 +1158,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         activity._widgets = None  # список виджетов — собрать заново
-        QTimer.singleShot(0, self.keep_on_screen)
+        QTimer.singleShot(0, self, self.keep_on_screen)
         self.setup_capture()
         self.sync_topmost()
         # разворачивают из свёрнутого (значок на панели задач, Alt+Tab) — показ от самой Windows (spontaneous),
@@ -1282,7 +1282,10 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         """Заказать новое стекло в фоне. Пока прошлое считается — запомнить и заказать потом (склейка)."""
         if PROFILE is not None:
             PROFILE.setdefault("стекло " + self.key, [0, 0.0])[0] += 1
-        if not self.isVisible():
+        try:
+            if not self.isVisible():
+                return
+        except RuntimeError:
             return
         if self.flat_mode():
             self.update_flat()
@@ -1435,7 +1438,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             self.last_src, self.glass_img, dark = payload[:3]
             self.glass_ver = ver
             if not ver or ver[0] != skins.version or ver[1] != skins.theme(self.glass_theme()):  # посчитано в старой теме — сразу заказать заново
-                QTimer.singleShot(0, self.rebuild)
+                QTimer.singleShot(0, self, self.rebuild)
             # стекло над чистым рабочим столом (впереди ничего нет и уже секунду ничего не менялось) —
             # запоминаем: его покажем сразу, когда окно свернут (см. Activity.check)
             if activity.mode == "desktop" and time.monotonic() - getattr(activity, "changed_at", 0.0) > 1.0:
@@ -1814,7 +1817,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
     def changeEvent(self, event):
         # виджет — часть рабочего стола: «свернуть все» (Win+D и т.п.) не должно его сворачивать
         if event.type() == QEvent.WindowStateChange and self.keep_bottom and self.isMinimized():
-            QTimer.singleShot(0, self.restore_minimized)
+            QTimer.singleShot(0, self, self.restore_minimized)
         super().changeEvent(event)
 
     def restore_minimized(self):
@@ -2062,6 +2065,9 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             sizes.addAction(tr("Ctrl + колесо мыши — плавнее")).setEnabled(False)
         self.add_actions(menu)
         skin_menu(menu)
+        if activity.copies is not None and hasattr(activity.copies, "populate_layouts_menu"):
+            lay_sub = menu.addMenu(tr("Раскладки"))
+            activity.copies.populate_layouts_menu(lay_sub)
         themes = menu.addMenu(tr("Стекло"))
         for name, text in (("auto", tr("Авто (по обоям)")), ("light", tr("Светлое")), ("dark", tr("Тёмное"))):
             a = themes.addAction(text, lambda n=name: self.set_theme(n))

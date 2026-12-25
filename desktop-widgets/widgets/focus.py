@@ -26,8 +26,20 @@ class FocusWidget(DesktopWidget):
         self.apply_shape()
         self.cfg.setdefault("preset", "25/5")
         self.cfg.setdefault("mode", "work")
+        self._hov = False
+        self.setCursor(Qt.PointingHandCursor)
         self.timer = QTimer(self, interval=1000, timeout=self.tick)
         self.timer.start()
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self._hov = True
+        self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self._hov = False
+        self.update()
 
     # ---------- состояние: mode (work/break), end (идёт) или left (пауза) ----------
 
@@ -105,25 +117,34 @@ class FocusWidget(DesktopWidget):
         frac = left / total if total else 0
         c1, c2 = (TOMATO, TOMATO2) if work else (GREEN, GREEN2)
 
-        R = min(r.width(), r.height()) * 0.33
-        c = QPointF(r.center().x(), r.top() + 16 + R)
+        R = min(r.width(), r.height()) * 0.32
+        c = QPointF(r.center().x(), r.top() + 17 + R)
         track = QColor(fg)
         track.setAlpha(28)
-        p.setPen(QPen(track, 11, Qt.SolidLine, Qt.RoundCap))
-        p.setBrush(Qt.NoBrush)
-        p.drawEllipse(c, R, R)
-        if frac > 0:
-            grad = kit.ring_brush(c, c1, c2, frac)
-            p.setPen(QPen(grad, 11, Qt.SolidLine, Qt.RoundCap))
-            p.drawArc(QRectF(c.x() - R, c.y() - R, 2 * R, 2 * R), 90 * 16, int(-frac * 360 * 16))
-        # листик помидора над кольцом (в работе) — свой рисунок
+        for i in range(12):
+            if work and i == 0:
+                continue
+            ang = math.radians(i * 30 - 90)
+            tk = QColor(fg)
+            tk.setAlpha(55 if i % 3 == 0 else 26)
+            p.setPen(QPen(tk, 1.3 if i % 3 == 0 else 1.0, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(c.x() + math.cos(ang) * (R + 7.0), c.y() + math.sin(ang) * (R + 7.0)),
+                       QPointF(c.x() + math.cos(ang) * (R + 10.0), c.y() + math.sin(ang) * (R + 10.0)))
+        if self._hov:
+            glow = QColor(c1)
+            glow.setAlpha(26 if dark else 22)
+            p.setPen(Qt.NoPen)
+            p.setBrush(glow)
+            p.drawEllipse(c, R - 4, R - 4)
+        kit.ring(p, c, R, frac, c1, track, 11, c2)
+        # листик помидора над кольцом (в работе)
         if work:
             p.setPen(Qt.NoPen)
-            p.setBrush(GREEN)  # ярко-зелёный и покрупнее: мелкий тёмный листик читался как грязь на кольце
+            p.setBrush(GREEN)
             for a in (-48, 0, 48):
                 rad = math.radians(a - 90)
-                tip = QPointF(c.x() + math.cos(rad) * 14, c.y() - R + math.sin(rad) * 14 + 2)
-                p.drawPolygon([QPointF(c.x() - 4.5, c.y() - R + 2), QPointF(c.x() + 4.5, c.y() - R + 2), tip])
+                tip = QPointF(c.x() + math.cos(rad) * 13.5, c.y() - R + math.sin(rad) * 13.5 + 2)
+                p.drawPolygon([QPointF(c.x() - 4.2, c.y() - R + 2), QPointF(c.x() + 4.2, c.y() - R + 2), tip])
 
         big = QFont("Bahnschrift SemiBold")
         big.setPixelSize(int(R * 0.5))
@@ -138,5 +159,12 @@ class FocusWidget(DesktopWidget):
         state = (tr("фокус") if work else tr("перерыв")) if self.running() else (tr("пауза") if "left" in self.cfg else tr("нажми"))
         p.drawText(QRectF(c.x() - R, c.y() + R * 0.2, 2 * R, 16), Qt.AlignCenter, state)
         n = self.today()
-        p.drawText(QRectF(r.left(), r.bottom() - 26, r.width(), 16), Qt.AlignCenter,
-                   tr("{} {} сегодня").format(n, tr('помидор') if n % 10 == 1 and n % 100 != 11 else tr('помидора') if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else tr('помидоров')))
+        cnt_lbl = tr("{} {} сегодня").format(
+            n, tr('помидор') if n % 10 == 1 and n % 100 != 11 else tr('помидора') if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else tr('помидоров'))
+        pill = QRectF(r.left() + 14, r.bottom() - 28, r.width() - 28, 20)
+        p.setPen(QPen(QColor(255, 255, 255, 28 if dark else 140), 1.0))
+        p.setBrush(QColor(255, 255, 255, 16 if dark else 100))
+        p.drawRoundedRect(pill, 10, 10)
+        p.setFont(small)
+        p.setPen(fg if n > 0 else dim)
+        p.drawText(pill, Qt.AlignCenter, cnt_lbl)

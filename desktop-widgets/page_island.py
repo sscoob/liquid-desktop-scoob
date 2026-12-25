@@ -24,6 +24,7 @@ QMAX = 16777215  # QWIDGETSIZE_MAX: снять старую фиксирован
 # цвета плиток в списке (верх, низ градиента)
 TILES = {"calls": ("#4CD964", "#1FA34A"), "notifications": ("#5AB8FF", "#2C7BEA"),
          "privacy": ("#FFA24C", "#F2742D"), "layout_toast": ("#8A6CFF", "#5B3FE0"),
+         "hoversage_drop": ("#10E88A", "#059669"), "quota_alerts": ("#FB7185", "#E11D48"),
          "agents": ("#C084FC", "#5B3FD6"), "codex": ("#4B5263", "#262A36"), "antigravity": ("#5ED39B", "#22A06B")}
 
 
@@ -93,7 +94,20 @@ def g_spark(p, r, color):
     p.drawPath(path)
 
 
+def g_target(p, r, color):
+    """Target emblem for Hoversage AI quota items."""
+    c = r.center()
+    rad = r.width() * 0.28
+    p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(color, r.width() * 0.085))
+    p.drawEllipse(c, rad, rad)
+    p.setPen(Qt.NoPen)
+    p.setBrush(color)
+    p.drawEllipse(c, rad * 0.38, rad * 0.38)
+
+
 GLYPHS = {"calls": g_phone, "notifications": g_bell, "privacy": g_mic, "layout_toast": g_keys,
+          "hoversage_drop": g_target, "quota_alerts": g_target,
           "agents": g_spark, "codex": g_spark, "antigravity": g_spark}
 
 
@@ -241,6 +255,9 @@ class IslandScene(Stage):
         p.setClipPath(edge)
         p.fillRect(QRectF(rect.left(), rect.top(), rect.width(), 6), QColor(0, 0, 0, 60) if dark else QColor(255, 255, 255, 120))
         p.restore()
+        if self.key in ("hoversage_drop", "quota_alerts"):
+            self._paint_hoversage_preview(p, rect, dark, isl)
+            return
         sizes = _previews().get(self.key, {})
         kinds = [k for k in ("small", "big") if k in sizes]
         if not kinds:
@@ -270,6 +287,86 @@ class IslandScene(Stage):
             p.setPen(cap)
             p.drawText(QRectF(r.left() - 20, r.bottom() + 12, r.width() + 40, 18), Qt.AlignCenter, labels[kind])
             x += w * s + gap
+
+    def _paint_hoversage_preview(self, p, rect, dark, isl):
+        fg = QColor("#f4f4f7") if isl else QColor("#151517")
+        dim = QColor(244, 244, 247, 145) if isl else QColor(21, 21, 23, 140)
+        cap = QColor(255, 255, 255, 200) if dark else QColor(30, 30, 40, 190)
+        opacity = (1.0 if self.shown else 0.4) * (1.0 if self.item_on else 0.45)
+        p.save()
+        p.setOpacity(opacity)
+        if self.key == "quota_alerts":
+            r = QRectF(rect.center().x() - 180, rect.center().y() - 24, 360, 40)
+            self.capsule(p, r, isl)
+            accent = QColor("#ff453a")
+            g_target(p, QRectF(r.left() + 10, r.center().y() - 12, 24, 24), accent)
+            f = QFont("Segoe UI Semibold")
+            f.setPixelSize(13)
+            p.setFont(f)
+            p.setPen(fg)
+            p.drawText(QRectF(r.left() + 38, r.top(), 196, r.height()), Qt.AlignLeft | Qt.AlignVCenter, "Claude Code · 5h Session")
+            pill = QRectF(r.right() - 118, r.center().y() - 10, 106, 20)
+            p.setPen(QPen(QColor(255, 69, 58, 130), 1))
+            p.setBrush(QColor(255, 69, 58, 52))
+            p.drawRoundedRect(pill, 10, 10)
+            f2 = QFont("Bahnschrift SemiBold")
+            f2.setPixelSize(11)
+            p.setFont(f2)
+            p.setPen(QColor("#ff8a80") if isl else QColor("#b91c1c"))
+            p.drawText(pill, Qt.AlignCenter, "5% left · 1h 12m")
+            p.restore()
+            p.setFont(self.f_small)
+            p.setPen(cap)
+            p.drawText(QRectF(r.left(), r.bottom() + 14, r.width(), 18), Qt.AlignCenter, tr("Так выглядит на острове"))
+            return
+        # Hoversage drop + expanded card preview
+        r_sm = QRectF(rect.center().x() - 250, rect.center().y() - 20, 116, 36)
+        r_dr = QRectF(r_sm.right() + 8, r_sm.top(), 36, 36)
+        r_big = QRectF(r_dr.right() + 34, rect.center().y() - 68, 290, 132)
+        for box in (r_sm, r_dr, r_big):
+            self.capsule(p, box, isl)
+        f_clk = QFont("Bahnschrift SemiBold")
+        f_clk.setPixelSize(15)
+        p.setFont(f_clk)
+        p.setPen(fg)
+        p.drawText(r_sm, Qt.AlignCenter, "21:30")
+        acc = QColor("#10e88a")
+        dc = r_dr.center()
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(16, 232, 138, 65), 2.5))
+        p.drawEllipse(dc, 10.5, 10.5)
+        p.setPen(QPen(acc, 2.5, Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(QRectF(dc.x() - 10.5, dc.y() - 10.5, 21, 21), 90 * 16, -275 * 16)
+        p.setPen(Qt.NoPen)
+        p.setBrush(acc)
+        p.drawEllipse(dc, 2.6, 2.6)
+        # Expanded card header + 3 mini bars
+        g_target(p, QRectF(r_big.left() + 12, r_big.top() + 10, 22, 22), QColor("#ef4444"))
+        fh = QFont("Segoe UI Semibold")
+        fh.setPixelSize(13)
+        p.setFont(fh)
+        p.setPen(fg)
+        p.drawText(QRectF(r_big.left() + 38, r_big.top() + 10, 120, 22), Qt.AlignLeft | Qt.AlignVCenter, "Hoversage · 14 live")
+        p.setPen(dim)
+        p.setFont(self.f_small)
+        p.drawText(QRectF(r_big.right() - 92, r_big.top() + 10, 78, 22), Qt.AlignRight | Qt.AlignVCenter, "42.8M tok")
+        for i, (nm, frac, col) in enumerate((("Claude Code", 0.72, acc), ("Codex", 0.44, acc), ("Antigravity", 0.18, QColor("#ff9f0a")))):
+            y = r_big.top() + 42 + i * 28
+            p.setPen(fg)
+            p.drawText(QRectF(r_big.left() + 16, y, 160, 14), Qt.AlignLeft | Qt.AlignVCenter, nm)
+            p.setPen(dim)
+            p.drawText(QRectF(r_big.right() - 80, y, 64, 14), Qt.AlignRight | Qt.AlignVCenter, f"{int(frac * 100)}% left")
+            bar = QRectF(r_big.left() + 16, y + 17, r_big.width() - 32, 4.5)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 255, 255, 34) if isl else QColor(0, 0, 0, 28))
+            p.drawRoundedRect(bar, 2.25, 2.25)
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(bar.left(), bar.top(), bar.width() * frac, bar.height()), 2.25, 2.25)
+        p.restore()
+        p.setFont(self.f_small)
+        p.setPen(cap)
+        p.drawText(QRectF(r_sm.left(), r_big.bottom() + 12, r_dr.right() - r_sm.left(), 18), Qt.AlignCenter, tr("Свёрнутый"))
+        p.drawText(QRectF(r_big.left(), r_big.bottom() + 12, r_big.width(), 18), Qt.AlignCenter, tr("Развёрнутый"))
 
 
 # ---------- раздел ----------
@@ -308,7 +405,9 @@ class IslandPane(IslandPage):
                 ("calls", tr("Звонки"), "Discord, Telegram, Zoom"),
                 ("notifications", tr("Уведомления"), tr("От кого и первая строка")),
                 ("privacy", tr("Микрофон"), tr("Точка, пока он пишет")),
-                ("layout_toast", tr("Раскладка"), tr("Когда меняешь язык ввода"))):
+                ("layout_toast", tr("Раскладка"), tr("Когда меняешь язык ввода")),
+                ("hoversage_drop", tr("AI-лимиты"), tr("Капля Hoversage справа")),
+                ("quota_alerts", tr("Сигналы лимитов"), tr("Когда AI близок к лимиту"))):
             sw = self.shows[key]
             self.add_item(lay, key, title, sub, sw, sw.toolTip())
         lay.addWidget(group_label(tr("AI-помощники")))

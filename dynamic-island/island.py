@@ -35,8 +35,8 @@ import screen
 import wicons
 import sense
 import skins
-from bridge import (Audio, focus_cfg, focus_left, focus_length, focus_today, settings, timer_cfg, timer_left,
-                    widgets)
+from bridge import (Audio, focus_cfg, focus_left, focus_length, focus_today, open_hoversage, settings,
+                    timer_cfg, timer_left, widgets)
 from media import Media, YT_MUSIC_URL, accent, glyph, player_uri, toggle_glyph
 
 POOL = ThreadPoolExecutor(max_workers=1)
@@ -91,11 +91,12 @@ SIZES = {("music", False): (236, H), ("music", True): (384, 156), ("music", "min
          ("call", False): (204, H), ("call", True): (372, 100),
          ("privacy", False): (236, H), ("privacy", True): (236, H),
          ("weather", False): (116, H), ("weather", True): (384, 164),
+         ("hoversage", False): (152, H), ("hoversage", True): (396, 152),
          ("clock", False): (116, H), ("clock", True): (262, H),
          ("newyear", False): (150, H), ("newyear", True): (384, 132)}  # «Всегда показывать»: время, наведи — и дата
 # короткие сообщения: ширина; не раскрываются
 TOASTS = {"volume": 270, "clip": 300, "caps": 196, "device": 290, "island": 260, "weather": 300, "layout": 196,
-          "shot": 340, "notif": 392}
+          "quota": 360, "shot": 340, "notif": 392}
 TOAST_H = {"shot": 88, "notif": 68}     # скриншот — с крупным превью
 HANGUP = QColor("#ff3b30")      # красная «сбросить звонок»
 MIC, CAM = QColor("#ff9f0a"), QColor("#30d158")   # точки «микрофон / камера в работе», как на айфоне
@@ -312,6 +313,9 @@ class Island(QWidget):
         self.hung.connect(self.on_hung)
         self.hanging = 0.0                    # когда нажали «сбросить» — кнопка пока бледная
         self.wx = None                        # сводка погоды (виджет «Погода»), когда на острове больше ничего
+        self.hs_summary = None                # сводка AI-лимитов из Hoversage
+        self.hs_alerts_seen = set()
+        self.hs_seeded = False
         QApplication.clipboard().dataChanged.connect(self.on_clip)
         Media.get().changed.connect(self.on_media)
         self.hook = screen.watch_screenshot_keys(self.on_screenshot)
@@ -756,6 +760,35 @@ class Island(QWidget):
             code, name = sense.layout_names(lid)
             self.show_toast("layout", 1.4, code=code, name=name)
 
+    def check_hoversage(self):
+        """Live Hoversage summary + one-shot low-quota / rate-limit alert toast."""
+        want_drop = bool(settings.get("hoversage_drop", True))
+        want_alert = bool(settings.get("quota_alerts", True))
+        if not want_drop and not want_alert:
+            self.hs_summary = None
+            return
+        summary = widgets.hoversage_summary()
+        self.hs_summary = summary
+        if not summary:
+            return
+        if not self.hs_seeded:
+            self.hs_seeded = True
+            self.hs_alerts_seen.update(a["fp"] for a in summary.get("alerts") or ())
+            return
+        if not want_alert or self.full_screen():
+            self.hs_alerts_seen.update(a["fp"] for a in summary.get("alerts") or ())
+            return
+        for alert in summary.get("alerts") or ():
+            if alert["fp"] in self.hs_alerts_seen:
+                continue
+            self.hs_alerts_seen.add(alert["fp"])
+            if len(self.hs_alerts_seen) > 128:
+                self.hs_alerts_seen = {a["fp"] for a in summary.get("alerts") or ()}
+            self.show_toast("quota", 5.5, **alert)
+            urgent = alert.get("status") == "rate_limited" or alert.get("used", 0) >= 95.0
+            self.ripple(None, RED if urgent else ORANGE)
+            break
+
     def check_notes(self):
         """Пришло уведомление (Telegram, Discord…) — капсула раскрывается: аватар, от кого, первая строка."""
         notes = self.sense.notes
@@ -901,6 +934,7 @@ class Island(QWidget):
         self.check_weather()
         self.check_layout()
         self.check_notes()
+        self.check_hoversage()
         if self.toast and self.toast["kind"] in ("shot", "notif") and self.hover:  # читают — не убирать
             self.toast["until"] = max(self.toast["until"], time.monotonic() + 1.0)
         if self.toast and time.monotonic() >= self.toast["until"]:
@@ -963,6 +997,8 @@ class Island(QWidget):
         # открыт; закрыли плеер (Spotify, вкладку YouTube Music) — уходит сама
         if m and not m.get("playing"):
             items.append((7, "music", "pause"))
+        if settings.get("hoversage_drop", True) and self.hs_summary and self.hs_summary.get("live_count", 0) > 0:
+            items.append((7.8, "hoversage", "on"))
         if not call and (priv.get("mic") or priv.get("cam")):
             items.append((8, "privacy", "cam" if priv.get("cam") else "mic"))
         # погода — маленькая пилюля слева от капсулы (сводку пишет виджет «Погода»);
@@ -1494,6 +1530,8 @@ class Island(QWidget):
             self.swipe_from = pos  # вдруг это смах вверх (см. mouseMoveEvent)
         if event.button() == Qt.RightButton:
             menu = QMenu()
+            if self.hs_summary and self.hs_summary.get("live_count", 0) > 0:
+                menu.addAction(tr("AI-лимиты (Hoversage)"), lambda: (self.peek("hoversage", 8), self.poll()))
             menu.addAction(tr("Настройки…"), self.open_settings)
             line = bool(settings.get("line", False))
             def to_line(on=not line):
@@ -1512,18 +1550,26 @@ class Island(QWidget):
             return
         if self.bubble2.x > 0.5 and self.bubble2_rect.contains(pos):  # вторая капля — её дело в центр
             self.primary()
-            self.start_swap(self.bubble2_rect, self.third)
-            self.pinned = self.third
+            target_kind = self.third
+            self.start_swap(self.bubble2_rect, target_kind)
+            if target_kind == "hoversage":
+                self.peek("hoversage", 8)
+            else:
+                self.pinned = target_kind
             self.toast = None
             self.poll()
-            self.ripple(pos, self.kind_color(self.pinned))
+            self.ripple(pos, self.kind_color(target_kind))
             return
         if self.bubble.x > 0.5 and self.bubble_rect.contains(pos):
-            self.start_swap(self.bubble_rect, self.primary()[1])
-            self.pinned = self.primary()[1]
+            target_kind = self.primary()[1]
+            self.start_swap(self.bubble_rect, target_kind)
+            if target_kind == "hoversage":
+                self.peek("hoversage", 8)
+            else:
+                self.pinned = target_kind
             self.toast = None
             self.poll()  # сначала пересчитать дела (всплывашки уже нет), потом волна
-            self.ripple(pos, self.kind_color(self.pinned))
+            self.ripple(pos, self.kind_color(target_kind))
             return
         if not self.shapes()[0].contains(pos):
             return
@@ -1540,6 +1586,8 @@ class Island(QWidget):
         if kind == "toast":  # клик по сообщению — убрать его (скриншот — сперва открыть)
             if self.toast and self.toast["kind"] == "shot":
                 self.open_shot()
+            elif self.toast and self.toast["kind"] == "quota":
+                open_hoversage()
             elif self.toast and self.toast["kind"] == "notif" and self.toast.get("link"):
                 os.startfile(self.toast["link"])
             self.toast = None
@@ -1602,6 +1650,8 @@ class Island(QWidget):
         elif kind == "weather" and self.wx:
             import urllib.parse
             os.startfile("https://www.google.com/search?q=" + urllib.parse.quote(tr("погода") + " " + self.wx.get("city", "")))
+        elif kind == "hoversage":
+            open_hoversage()
 
     def press(self, name):
         now = time.time()
@@ -1611,6 +1661,9 @@ class Island(QWidget):
             Media.get().command(name, value)
             self.music = {**self.music, name: value}
             self.repaint_area()
+            return
+        if name == "hs_open":
+            open_hoversage()
             return
         if name == "c_open":
             call = self.call_state()
@@ -1689,11 +1742,21 @@ class Island(QWidget):
             return CAM if (self.sense.state.get("cam")) else MIC
         if kind == "weather":
             return QColor("#5ab8ff")
+        if kind == "hoversage":
+            hs = getattr(self, "hs_summary", None) or {}
+            used = hs.get("max_used", 0.0)
+            if used >= 95.0:
+                return RED
+            if used >= 75.0:
+                return ORANGE
+            return QColor(hs.get("accent") or "#10e88a")
         if kind == "newyear":
             return GOLD
         if kind == "toast" and self.toast:
             if self.toast["kind"] == "notif":
                 return QColor(self.toast.get("color", "#8e8e93"))
+            if self.toast["kind"] == "quota":
+                return RED if self.toast.get("status") == "rate_limited" or self.toast.get("used", 0) >= 95 else ORANGE
             return BLUE if self.toast["kind"] in ("clip", "device") else QColor(FG)
         return QColor(FG)
 
@@ -2106,8 +2169,12 @@ class Island(QWidget):
         p.setPen(QPen(with_alpha(color, 0.22), width))
         p.drawEllipse(c, rad, rad)
         if frac > 0:
+            box = QRectF(c.x() - rad, c.y() - rad, 2 * rad, 2 * rad)
+            span = int(-360 * 16 * min(1.0, frac))
+            p.setPen(QPen(with_alpha(color, 0.24), width + 4.5, Qt.SolidLine, Qt.RoundCap))
+            p.drawArc(box, 90 * 16, span)
             p.setPen(QPen(color, width, Qt.SolidLine, Qt.RoundCap))
-            p.drawArc(QRectF(c.x() - rad, c.y() - rad, 2 * rad, 2 * rad), 90 * 16, int(-360 * 16 * frac))
+            p.drawArc(box, 90 * 16, span)
 
     def timer_look(self):
         c = timer_cfg()
@@ -2145,8 +2212,12 @@ class Island(QWidget):
             rad = 21 if kind == "play" else 17
             rect = QRectF(x - rad, cy - rad, 2 * rad, 2 * rad)
             self.buttons[name] = rect
+            hov = self._cursor_pos is not None and rect.contains(self._cursor_pos)
             p.setPen(Qt.NoPen)
-            p.setBrush(accent_btn if kind == "play" else soft(34))
+            if hov and kind == "play":
+                p.setBrush(with_alpha(accent_btn, 0.34))
+                p.drawEllipse(rect.adjusted(-3.5, -3.5, 3.5, 3.5))
+            p.setBrush((accent_btn.lighter(112) if hov else accent_btn) if kind == "play" else soft(54 if hov else 34))
             p.drawEllipse(rect)
             m = rect.center()
             if kind == "reset":  # крестик
@@ -2530,6 +2601,10 @@ class Island(QWidget):
                        elide(tr("в буфере · нажми, чтобы открыть"), font(11, "Segoe UI"), w))
         elif kind == "notif":  # уведомление: аватар, имя, текст; справа — от какой программы
             color = QColor(t.get("color", "#8e8e93"))
+            wash = QRadialGradient(QPointF(r.left() + 42, cy), r.width() * 0.52)
+            wash.setColorAt(0.0, with_alpha(color, 0.22 if DARK else 0.14))
+            wash.setColorAt(1.0, with_alpha(color, 0.0))
+            p.fillRect(r, wash)
             c = QPointF(r.left() + 36, cy)
             av = t.get("avatar")
             if av is not None:
@@ -2567,6 +2642,35 @@ class Island(QWidget):
             p.setPen(DIM)
             p.drawText(QRectF(x, r.top() + 35, w, 20), Qt.AlignLeft | Qt.AlignVCenter,
                        elide(t.get("text", ""), font(12, "Segoe UI"), w))
+        elif kind == "quota":  # Hoversage low-quota / rate-limit alert toast
+            urgent = t.get("status") == "rate_limited" or t.get("used", 0) >= 95
+            accent = RED if urgent else ORANGE
+            wash = QRadialGradient(QPointF(r.left() + 34, cy), r.width() * 0.56)
+            wash.setColorAt(0.0, with_alpha(accent, 0.26 if DARK else 0.16))
+            wash.setColorAt(1.0, with_alpha(accent, 0.0))
+            p.fillRect(r, wash)
+            self.hoversage_icon(p, QPointF(r.left() + 20, cy), 8.5, accent)
+            pct = round(t.get("shown", 0.0))
+            badge_txt = f"{pct}% {'left' if t.get('remaining', True) else 'used'}"
+            if t.get("reset"):
+                badge_txt += f" · {t['reset']}"
+            fb = font(11, "Bahnschrift SemiBold")
+            bw = min(132.0, QFontMetricsF(fb).horizontalAdvance(badge_txt) + 16.0)
+            brect = QRectF(r.right() - 12 - bw, cy - 10, bw, 20)
+            p.setPen(QPen(with_alpha(accent, 0.45), 1))
+            p.setBrush(with_alpha(accent, 0.18 if DARK else 0.20))
+            p.drawRoundedRect(brect, 10, 10)
+            p.setFont(fb)
+            p.setPen(accent.lighter(128) if DARK else accent.darker(145))
+            p.drawText(brect, Qt.AlignCenter, elide(badge_txt, fb, bw - 8))
+            name = str(t.get("name") or "Hoversage")
+            lbl = str(t.get("label") or "")
+            head = f"{name} · {lbl}" if lbl else name
+            tx = r.left() + 36
+            tw = max(40.0, brect.left() - tx - 10)
+            p.setFont(font(13))
+            p.setPen(FG)
+            p.drawText(QRectF(tx, r.top(), tw, r.height()), Qt.AlignLeft | Qt.AlignVCenter, elide(head, font(13), tw))
         elif kind == "island":  # вернули горячей клавишей
             p.setPen(Qt.NoPen)
             p.setBrush(GREEN)
@@ -2645,6 +2749,10 @@ class Island(QWidget):
             self.voice_bars(p, r.right() - 38, cy, them, bars)
             return
         c = QPointF(r.left() + 50, cy)
+        wash = QRadialGradient(c, r.width() * 0.56)
+        wash.setColorAt(0.0, with_alpha(color, 0.22 if DARK else 0.15))
+        wash.setColorAt(1.0, with_alpha(color, 0.0))
+        p.fillRect(r, wash)
         if me > 0.05:
             p.setPen(Qt.NoPen)
             p.setBrush(with_alpha(color, 0.30 * me))
@@ -2670,16 +2778,21 @@ class Island(QWidget):
         # справа красная «сбросить», левее — «открыть приложение»
         end = QRectF(r.right() - 38 - 19, cy - 19, 38, 38)
         self.buttons["c_end"] = end
+        hov_end = self._cursor_pos is not None and end.contains(self._cursor_pos)
         p.setPen(Qt.NoPen)
         busy = time.monotonic() - self.hanging < 4
-        p.setBrush(with_alpha(HANGUP, 0.45) if busy else HANGUP)
+        if hov_end and not busy:
+            p.setBrush(with_alpha(HANGUP, 0.34))
+            p.drawEllipse(end.adjusted(-3.5, -3.5, 3.5, 3.5))
+        p.setBrush(with_alpha(HANGUP, 0.45) if busy else (HANGUP.lighter(112) if hov_end else HANGUP))
         p.drawEllipse(end)
         self.phone_icon(p, end.center(), QColor("#ffffff"), 0.95, rot=0)
         if call.get("open"):
             rect = QRectF(end.left() - 8 - 34, cy - 17, 34, 34)
             self.buttons["c_open"] = rect
+            hov_open = self._cursor_pos is not None and rect.contains(self._cursor_pos)
             p.setPen(Qt.NoPen)
-            p.setBrush(soft(34))
+            p.setBrush(soft(54 if hov_open else 34))
             p.drawEllipse(rect)
             m = rect.center()
             p.setPen(QPen(FG, 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
@@ -2772,6 +2885,130 @@ class Island(QWidget):
                     p.setFont(font(9, "Segoe UI"))
                     p.setPen(QColor("#5ab8ff"))
                     p.drawText(QRectF(cx - 30, y + 56, 60, 12), Qt.AlignCenter, f"{hh['pop']:.0f}%")
+
+    def hoversage_icon(self, p, c, rad=9.0, ring_col=None):
+        """Hoversage target emblem."""
+        col = ring_col or QColor("#ef4444")
+        p.setPen(Qt.NoPen)
+        p.setBrush(with_alpha(col, 0.24))
+        p.drawEllipse(c, rad, rad)
+        p.setPen(QPen(col, 1.8))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(c, rad * 0.62, rad * 0.62)
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        p.drawEllipse(c, rad * 0.24, rad * 0.24)
+
+    def draw_hoversage(self, p, r, big):
+        """Live Hoversage AI quota HUD inside Dynamic Island."""
+        hs = getattr(self, "hs_summary", None)
+        if not hs:
+            return
+        accent = QColor(hs.get("accent") or "#10e88a")
+        live = hs.get("live_count", 0)
+        tok_s = hs.get("today_text") or "0"
+        cy = r.center().y()
+        if not big:
+            self.hoversage_icon(p, QPointF(r.left() + 20, cy), 8.5)
+            p.setFont(font(12, "Segoe UI Semibold"))
+            p.setPen(FG)
+            p.drawText(QRectF(r.left() + 34, r.top(), 52, r.height()), Qt.AlignLeft | Qt.AlignVCenter, f"{live} live")
+            p.setFont(font(12, "Bahnschrift SemiBold"))
+            p.setPen(accent.lighter(115) if DARK else accent.darker(150))
+            p.drawText(QRectF(r.right() - 62, r.top(), 48, r.height()), Qt.AlignRight | Qt.AlignVCenter, tok_s)
+            return
+        # Ambient Hoversage aura
+        wash = QRadialGradient(QPointF(r.left() + 56, r.top() + 34), r.width() * 0.65)
+        wash.setColorAt(0.0, with_alpha(accent, 0.22 if DARK else 0.14))
+        wash.setColorAt(1.0, with_alpha(accent, 0.0))
+        p.fillRect(r, wash)
+        x0, x1 = r.left() + 18.0, r.right() - 18.0
+        hy = r.top() + 12.0
+        self.hoversage_icon(p, QPointF(x0 + 9, hy + 11), 9.5)
+        p.setFont(font(14, "Segoe UI Semibold"))
+        p.setPen(FG)
+        p.drawText(QRectF(x0 + 25, hy, 90, 22), Qt.AlignLeft | Qt.AlignVCenter, "Hoversage")
+        # Live pill
+        live_lbl = f"{live} live"
+        fl = font(10, "Segoe UI Semibold")
+        lw = QFontMetricsF(fl).horizontalAdvance(live_lbl) + 14.0
+        lrect = QRectF(x0 + 104, hy + 2, lw, 18.0)
+        p.setPen(QPen(with_alpha(accent, 0.38), 1.0))
+        p.setBrush(with_alpha(accent, 0.16 if DARK else 0.18))
+        p.drawRoundedRect(lrect, 9.0, 9.0)
+        p.setFont(fl)
+        p.setPen(accent.lighter(120) if DARK else accent.darker(165))
+        p.drawText(lrect, Qt.AlignCenter, live_lbl)
+        # Open Hoversage button (right) + Today tokens
+        open_r = QRectF(x1 - 24, hy - 1, 24, 24)
+        self.buttons["hs_open"] = open_r
+        hov = self._cursor_pos is not None and open_r.contains(self._cursor_pos)
+        p.setPen(Qt.NoPen)
+        p.setBrush(soft(52 if hov else 28))
+        p.drawRoundedRect(open_r, 8, 8)
+        oc = open_r.center()
+        p.setPen(QPen(FG if hov else DIM, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        p.drawLine(QPointF(oc.x() - 4, oc.y() + 4), QPointF(oc.x() + 4, oc.y() - 4))
+        p.drawPolyline([QPointF(oc.x() - 1, oc.y() - 4), QPointF(oc.x() + 4, oc.y() - 4), QPointF(oc.x() + 4, oc.y() + 1)])
+        tok_lbl = f"{tok_s} tok"
+        p.setFont(font(11, "Bahnschrift SemiBold"))
+        p.setPen(DIM)
+        p.drawText(QRectF(lrect.right() + 6, hy, open_r.left() - lrect.right() - 14, 22),
+                   Qt.AlignRight | Qt.AlignVCenter, tok_lbl)
+        # Subtle header divider
+        p.setPen(QPen(soft(26), 1.0))
+        p.drawLine(QPointF(x0, hy + 28), QPointF(x1, hy + 28))
+        # Top 3 hottest / primary live providers
+        provs = hs.get("providers") or []
+        if not provs:
+            p.setFont(font(12, "Segoe UI"))
+            p.setPen(DIM)
+            p.drawText(QRectF(x0, hy + 46, x1 - x0, 24), Qt.AlignCenter, tr("Нет активных лимитов"))
+            return
+        y = hy + 36.0
+        row_h = 31.0
+        w = x1 - x0
+        for pr in provs[:3]:
+            used = pr["used"]
+            bc = RED if pr["status"] == "rate_limited" or used >= 95.0 else ORANGE if used >= 75.0 else accent
+            # Status dot
+            dc = QPointF(x0 + 4.5, y + 7.5)
+            p.setPen(Qt.NoPen)
+            p.setBrush(with_alpha(bc, 0.30))
+            p.drawEllipse(dc, 5.2, 5.2)
+            p.setBrush(bc)
+            p.drawEllipse(dc, 2.6, 2.6)
+            # Name + bar label
+            suffix = f" · {pr['label']}" if pr.get("label") else ""
+            pct_s = f"{round(pr['shown'])}% {'left' if pr['remaining'] else 'used'}"
+            right_s = f"{pct_s} · {pr['reset']}" if pr.get("reset") else pct_s
+            fr = font(11, "Bahnschrift SemiBold")
+            rw = min(w * 0.48, QFontMetricsF(fr).horizontalAdvance(right_s) + 6)
+            p.setFont(font(12, "Segoe UI Semibold"))
+            p.setPen(FG)
+            p.drawText(QRectF(x0 + 14, y, w - rw - 20, 15), Qt.AlignLeft | Qt.AlignVCenter,
+                       elide(pr["name"] + suffix, font(12, "Segoe UI Semibold"), w - rw - 20))
+            p.setFont(fr)
+            p.setPen(RED if used >= 95.0 else (FG if DARK else bc.darker(155)))
+            p.drawText(QRectF(x1 - rw, y, rw, 15), Qt.AlignRight | Qt.AlignVCenter, right_s)
+            # Luminous gradient quota bar
+            bar = QRectF(x0 + 14, y + 18.0, w - 14, 5.0)
+            p.setPen(Qt.NoPen)
+            p.setBrush(soft(32))
+            p.drawRoundedRect(bar, 2.5, 2.5)
+            frac = max(0.0, min(1.0, pr["shown"] / 100.0))
+            if frac > 0:
+                fw = max(5.0, bar.width() * frac)
+                qg = QLinearGradient(bar.left(), 0, bar.left() + fw, 0)
+                qg.setColorAt(0.0, bc.darker(108))
+                qg.setColorAt(1.0, bc.lighter(122))
+                p.setBrush(qg)
+                p.drawRoundedRect(QRectF(bar.left(), bar.top(), fw, bar.height()), 2.5, 2.5)
+                if fw > 10:
+                    p.setBrush(QColor(255, 255, 255, 55))
+                    p.drawRoundedRect(QRectF(bar.left() + 2, bar.top() + 0.6, fw - 4, 1.8), 0.9, 0.9)
+            y += row_h
 
     def draw_privacy(self, p, r, big):
         st = self.sense.state
@@ -3004,3 +3241,13 @@ class Island(QWidget):
                 self.mic_icon(p, QPointF(c.x(), c.y() + 0.5), MIC)
         elif kind == "agent":
             ag.icon(p, self.agent[0], self.state_of("agent") or "think", QPointF(c.x(), c.y() + 1), 11, FG)
+        elif kind == "hoversage":
+            hs = getattr(self, "hs_summary", None) or {}
+            rem = max(0.0, min(1.0, hs.get("min_remaining", 100.0) / 100.0))
+            col = self.kind_color("hoversage")
+            self.ring(p, c, 10.5, 2.6, max(0.08, rem), col)
+            p.setPen(Qt.NoPen)
+            p.setBrush(with_alpha(col, 0.30))
+            p.drawEllipse(c, 5.0, 5.0)
+            p.setBrush(col)
+            p.drawEllipse(c, 2.6, 2.6)

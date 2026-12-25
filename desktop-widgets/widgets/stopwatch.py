@@ -1,9 +1,10 @@
 """Секундомер: старт/пауза, круги, сброс. Идёт по часам компьютера, поэтому переживает перезапуск программы."""
+import math
 from lang import tr
 import time
 
-from PySide6.QtCore import QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QPainter, QPen
 
 from core import DesktopWidget, activity, config, grid
 from widgets import kit
@@ -32,6 +33,8 @@ class StopwatchWidget(DesktopWidget):
         self.cfg.setdefault("started", None)  # когда нажали «старт» (время компьютера)
         self.cfg.setdefault("laps", [])
         self.buttons = {}
+        self._hovered = None
+        self.setMouseTracking(True)
         self.timer = QTimer(self, interval=100, timeout=self.tick)
         self.timer.start()
 
@@ -52,6 +55,24 @@ class StopwatchWidget(DesktopWidget):
                 self.press(name)
                 return True
         return False
+
+    def mouseMoveEvent(self, event):
+        super().mouseMoveEvent(event)
+        if self._drag is not None:
+            return
+        pos = event.position() / self.scale()
+        hit = next((name for name, rect in self.buttons.items() if rect.contains(pos)), None)
+        if hit != self._hovered:
+            self._hovered = hit
+            self.setCursor(Qt.PointingHandCursor if hit is not None else Qt.ArrowCursor)
+            self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if self._hovered is not None:
+            self._hovered = None
+            self.unsetCursor()
+            self.update()
 
     def press(self, name):
         now = self.elapsed()
@@ -77,8 +98,15 @@ class StopwatchWidget(DesktopWidget):
         running = bool(self.cfg["started"])
         now = self.elapsed()
 
-        # слева: кольцо — бегущая минута (как у «Таймера»: перелив голубой → синий), внутри время
+        # слева: кольцо хронографа с 12 рисками — бегущая минута
         c, R, tile = kit.ring_tile(r)
+        for i in range(12):
+            ang = math.radians(i * 30 - 90)
+            tk = QColor(fg)
+            tk.setAlpha(60 if i % 3 == 0 else 28)
+            p.setPen(QPen(tk, 1.3 if i % 3 == 0 else 1.0, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(c.x() + math.cos(ang) * (R + 7.0), c.y() + math.sin(ang) * (R + 7.0)),
+                       QPointF(c.x() + math.cos(ang) * (R + 10.0), c.y() + math.sin(ang) * (R + 10.0)))
         kit.ring(p, c, R, (now % 60) / 60 if now else 0, kit.CYAN, track, 11, kit.ACCENT)
         m, s = divmod(int(now), 60)
         h, m = divmod(m, 60)
@@ -88,7 +116,7 @@ class StopwatchWidget(DesktopWidget):
         kit.text(p, QRectF(c.x() - R, c.y() + R * 0.22, 2 * R, 16), f".{int(now * 10) % 10} " + tr("с"), dim, 11,
                  align=Qt.AlignCenter)
 
-        # справа: заголовок и чип, последние круги, кнопки
+        # справа: заголовок и чип, последние круги, кнопки с наведением
         x = tile.right() + 16
         w = r.right() - 16 - x
         state = (tr("идёт"), kit.GREEN) if running else (tr("пауза"), kit.AMBER) if now else (tr("готов"), kit.GRAY)
@@ -96,9 +124,13 @@ class StopwatchWidget(DesktopWidget):
         kit.text(p, QRectF(x, r.top() + 14, w - cw - 6, 22), tr("Секундомер"), fg, 16, "Segoe UI Semibold", elide=True)
         laps = self.cfg["laps"]
         for i, lap in enumerate(laps[:3]):
-            y = r.top() + 42 + i * 17
-            kit.text(p, QRectF(x, y, w, 16), tr("круг {}").format(len(laps) - i), dim, 11)
-            kit.text(p, QRectF(x, y, w, 16), fmt(lap), fg, 12, align=Qt.AlignRight | Qt.AlignVCenter)
+            y = r.top() + 42 + i * 18
+            if i == 0:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(255, 255, 255, 18 if dark else 110))
+                p.drawRoundedRect(QRectF(x - 4, y - 1, w + 8, 17), 6, 6)
+            kit.text(p, QRectF(x, y, w, 15), tr("круг {}").format(len(laps) - i), fg if i == 0 else dim, 11)
+            kit.text(p, QRectF(x, y, w, 15), fmt(lap), fg, 12, "Bahnschrift SemiBold", Qt.AlignRight | Qt.AlignVCenter)
         if not laps:
             kit.text(p, QRectF(x, r.top() + 42, w, 16), tr("кругов нет"), dim, 11)
 
@@ -109,4 +141,5 @@ class StopwatchWidget(DesktopWidget):
             rad = 19 if name == "main" else 16
             rect = QRectF(cx + dx - rad, cy - rad, 2 * rad, 2 * rad)
             self.buttons[name] = rect
-            kit.round_button(p, rect, glyph, fg, dark, (RED if running else kit.ACCENT) if name == "main" else None)
+            kit.round_button(p, rect, glyph, fg, dark, (RED if running else kit.ACCENT) if name == "main" else None,
+                             hover=self._hovered == name)

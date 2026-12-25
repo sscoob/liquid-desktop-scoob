@@ -264,6 +264,7 @@ def check_widgets(catalog):
     assert hs_w.isVisible() and affinity(hs_w) == 0
     check_hoversage(hs_w, providers)
     check_v020_widgets(catalog)
+    check_v030_widgets(catalog)
     check_media_rims()
     check_bitmap()
     check_counter_config()
@@ -341,6 +342,92 @@ def check_v020_widgets(catalog):
             w.close()
             w.deleteLater()
     assert not catalog.instances["player"].grab().isNull()
+
+
+def check_v030_widgets(catalog):
+    import core
+    import page_island
+    import skins
+    import widgets
+    from widgets import weather as wx_mod
+    from PySide6.QtCore import QPointF, QRectF
+    from PySide6.QtGui import QImage, QPainter
+
+    # Temperature formatting matches Dynamic Island in English (no leading '+' for positive values).
+    assert wx_mod.fmt_temp(29) == "29°" and wx_mod.fmt_temp(-4) == "-4°" and wx_mod.fmt_temp(0) == "0°"
+
+    # Desktop Layout Presets (save / apply / delete) + Zen Mode (hide all / restore).
+    before_keys = set(catalog.instances.keys())
+    before_skin = skins.current_id()
+    assert catalog.save_layout("Coding")
+    assert "Coding" in catalog.layouts_dict()
+    assert catalog.toggle_zen() is True
+    assert catalog.zen_active() and not catalog.instances
+    assert catalog.toggle_zen() is False
+    assert not catalog.zen_active() and set(catalog.instances.keys()) == before_keys
+
+    core.set_skin("aurora")
+    assert skins.current_id() == "aurora"
+    catalog.toggle(widgets.ClockWidget)
+    assert "clock" not in catalog.instances
+    assert catalog.apply_layout("Coding") is True
+    assert skins.current_id() == before_skin and set(catalog.instances.keys()) == before_keys
+    assert all(affinity(w) == 0 for w in catalog.instances.values())
+    assert catalog.delete_layout("Coding") is True and "Coding" not in catalog.layouts_dict()
+
+    # VolumeWidget jelly_busy bug fix + Round-2 upgraded widget smoke renders (dark + light).
+    for cls in (widgets.VolumeWidget, widgets.WaterWidget, widgets.FocusWidget, widgets.StopwatchWidget,
+                widgets.BreatheWidget, widgets.AnalogClockWidget, widgets.NetworkWidget, widgets.PingWidget,
+                widgets.CalendarWidget, widgets.HabitsWidget, widgets.ProgressWidget):
+        w = cls()
+        w.preview = True
+        w.keep_bottom = False
+        if cls is widgets.VolumeWidget:
+            assert not w.jelly_busy()
+            w.sliding = True
+            assert w.jelly_busy()
+            w.sliding = False
+            w.value, w.muted = 0.68, False
+            w._hovered = "track"
+        elif cls is widgets.BreatheWidget:
+            w.started = time.time() - 2.0
+            w._hover_btn = True
+        elif cls is widgets.StopwatchWidget:
+            w.cfg["laps"] = [12.4, 28.9]
+            w._hovered = "main"
+        elif cls is widgets.NetworkWidget:
+            w.down.append(1_800_000.0)
+            w.up.append(620_000.0)
+        elif cls is widgets.PingWidget:
+            w.last = [18.0, 24.0, 62.0]
+            w.history.extend([22.0, 19.0, 25.0, 18.0])
+        elif cls is widgets.WaterWidget:
+            w._hovered = "plus"
+        elif cls is widgets.FocusWidget:
+            w._hov = True
+        elif cls is widgets.CalendarWidget:
+            w.offset = 1
+            w._hover_head = True
+        for dark in (True, False):
+            w.dark = dark
+            assert not w.grab().isNull()
+        w.close()
+        w.deleteLater()
+
+    # Island settings live preview for Hoversage drop and Quota alerts.
+    scene = page_island.IslandScene()
+    scene.resize(620, 300)
+    img = QImage(620, 300, QImage.Format_ARGB32_Premultiplied)
+    for key in ("hoversage_drop", "quota_alerts"):
+        scene.set(key=key, shown=True, item_on=True)
+        for dark in (True, False):
+            img.fill(0)
+            p = QPainter(img)
+            try:
+                scene.paint_content(p, QRectF(0, 0, 620, 300), dark)
+            finally:
+                p.end()
+    scene.deleteLater()
 
 
 def check_hoversage(w, providers):
@@ -555,16 +642,25 @@ def check_bridge():
     assert json.loads(fixture.read_text())["timer"]["left"] == 72
     client.now_checked, client.now_data = time.monotonic(), ["bad"]
     assert client.weather_now() is None
-    # Hoversage quota bridge parsing: valid, aliased, missing, malformed.
+    # Hoversage quota & summary bridge parsing: valid, aliased, hottest sorting, alerts, hidden, malformed.
     hs_dir = Path(os.environ["APPDATA"]) / "Hoversage"
     hs_dir.mkdir(exist_ok=True)
-    (hs_dir / "config.json").write_text(json.dumps({"percent_display": "remaining"}))
+    (hs_dir / "config.json").write_text(json.dumps({
+        "percent_display": "remaining", "accent": "sage", "hidden_providers": ["hidden_ai"]
+    }))
+    (hs_dir / "daily_tokens.json").write_text(json.dumps({"days": {time.strftime("%Y-%m-%d"): 12_500_000}}))
     (hs_dir / "last_good.json").write_text(json.dumps({
         "providers": [
             {"id": "claude", "name": "Claude Code", "status": "connected",
+             "local_tokens": {"today_tokens": 5_400_000},
              "bars": [{"label": "5h Session", "used_percent": 32.0, "resets_at": "2099-01-01T00:00:00Z"}]},
             {"id": "codex_me", "name": "Codex ME", "status": "connected",
-             "bars": [{"label": "5h Session", "used_percent": 15.0}]},
+             "local_tokens": {"today_tokens": 2_100_000},
+             "bars": [{"label": "5h Session", "used_percent": 92.0, "resets_at": "2099-01-01T01:00:00Z"}]},
+            {"id": "antigravity", "name": "Antigravity", "status": "rate_limited",
+             "bars": [{"label": "Session", "used_percent": 100.0, "resets_at": "2099-01-01T02:00:00Z"}]},
+            {"id": "hidden_ai", "name": "Hidden", "status": "connected",
+             "bars": [{"label": "5h", "used_percent": 99.0}]},
         ]
     }))
     client._hs_checked = -1e9
@@ -572,13 +668,20 @@ def check_bridge():
     q_claude = client.hoversage_quota("claude")
     assert q_claude is not None and q_claude["used"] == 32.0 and q_claude["shown"] == 68.0 and q_claude["remaining"]
     q_codex = client.hoversage_quota("codex")
-    assert q_codex is not None and q_codex["used"] == 15.0
+    assert q_codex is not None and q_codex["used"] == 92.0
     assert client.hoversage_quota("unknown_agent") is None
+    summary = client.hoversage_summary()
+    assert summary is not None and summary["live_count"] == 3 and summary["today_tokens"] == 7_500_000
+    assert summary["today_text"] == "7.5M" and summary["accent"] == "#10e88a"
+    assert [p["id"] for p in summary["providers"]] == ["antigravity", "codex_me", "claude"]
+    assert len(summary["alerts"]) == 2
     (hs_dir / "last_good.json").write_text("{broken json")
     client._hs_checked = -1e9
     client._hs_sig = None
     assert client.hoversage_quota("claude") is None
+    assert client.hoversage_summary() is None
     (hs_dir / "last_good.json").unlink(missing_ok=True)
+    (hs_dir / "daily_tokens.json").unlink(missing_ok=True)
 
 
 def check_cluster(w):
@@ -698,6 +801,45 @@ def check_cluster(w):
             assert w.bubble_rect.isEmpty() and w.wpill_rect.isEmpty()
             if kind == "music":
                 assert w.buttons["seek"].contains(w.bars["seek"].center())
+            if kind in ("timer", "focus", "call") and w.buttons:
+                first_btn = next(iter(w.buttons.values()))
+                w._cursor_pos = first_btn.center()
+                assert not w.grab().isNull()
+                w._cursor_pos = None
+        # Dynamic Island Hoversage live drop, click-to-expand HUD, and low-quota alert toast.
+        sample_hs = {
+            "live_count": 14, "today_tokens": 42_800_000, "today_text": "42.8M",
+            "accent": "#10e88a", "remaining": True, "min_remaining": 18.0, "max_used": 82.0,
+            "providers": [
+                {"key": "claude", "id": "claude", "name": "Claude Code", "status": "connected",
+                 "label": "5h Session", "used": 82.0, "shown": 18.0, "reset": "1h 12m", "remaining": True},
+                {"key": "codex", "id": "codex", "name": "Codex JOSHUA", "status": "connected",
+                 "label": "5h Session", "used": 44.0, "shown": 56.0, "reset": "3h 05m", "remaining": True},
+                {"key": "antigravity", "id": "antigravity", "name": "Antigravity", "status": "connected",
+                 "label": "Session", "used": 12.0, "shown": 88.0, "reset": "4h 40m", "remaining": True},
+            ],
+            "alerts": [
+                {"fp": "claude|5h Session|2099|low", "key": "claude", "name": "Claude Code",
+                 "label": "5h Session", "used": 93.0, "shown": 7.0, "reset": "1h 12m",
+                 "remaining": True, "status": "connected"},
+            ],
+        }
+        w.hs_summary = sample_hs
+        assert settle(["clock", "hoversage"], True, False).save("cluster-hoversage.png")
+        assert not w.bubble_rect.isEmpty()
+        QTest.mouseClick(w, Qt.LeftButton, pos=w.bubble_rect.center().toPoint())
+        assert w.peek_kind == "hoversage" and w.swap[2] == "hoversage"
+        w.peek_until, w.peek_kind, w.swap = 0, None, None
+        assert settle(["hoversage", "clock"], False, True).save("island-hoversage-card.png")
+        assert "hs_open" in w.buttons
+        w.hs_seeded = True
+        w.hs_alerts_seen = set()
+        with patch.object(di.widgets, "hoversage_summary", return_value=sample_hs):
+            w.check_hoversage()
+        assert w.toast and w.toast["kind"] == "quota"
+        assert settle(["toast", "clock"], False, False).save("island-quota-toast.png")
+        w.toast = None
+        w.hs_summary = None
         # Expanded clock keeps sleek horizontal geometry with weather pill centered cleanly.
         assert not settle(["clock"], True, True).isNull()
         # Verify fmt_temp + new flagship skins render cleanly in Dynamic Island chrome.
@@ -746,9 +888,9 @@ def check_release():
     assert "Programs\\LiquidDesktopScoob" in installer
     assert repo in bugreport.build_url()
     import applog
-    assert "0.2.0" in bugreport.version() and applog._version(str(Path.cwd())).startswith("0.2.0 ")
-    assert "AppVersion=0.2.0 " in installer and "AppVerName=Liquid Desktop Scoob 0.2.0" in installer
-    assert "version-0.2.0-" in (ROOT / "README.md").read_text("utf-8")
+    assert "0.3.0" in bugreport.version() and applog._version(str(Path.cwd())).startswith("0.3.0 ")
+    assert "AppVersion=0.3.0 " in installer and "AppVerName=Liquid Desktop Scoob 0.3.0" in installer
+    assert "version-0.3.0-" in (ROOT / "README.md").read_text("utf-8")
     assert mods.check_entry(json.loads((ROOT / "mods/index.json").read_text("utf-8"))["mods"][0])
     for source in (repo, "Hirtou/liquid-desktop"):
         client = Mock(build="20261220.0100")

@@ -90,8 +90,14 @@ def button(p, rect, label, fg, dark, color=None, size=12, tint=None, hover=False
         pill = QPainterPath()
         pill.addRoundedRect(QRectF(rect), rad, rad)
         skins.bevel(p, pill, QRectF(rect), dark, 0.4)
-    ink = QColor("white") if color is not None else \
-        (QColor(tint).lighter(130) if dark else QColor(tint).darker(170)) if tint is not None else fg
+    if color is not None:
+        c_btn = QColor(color)
+        lum = 0.299 * c_btn.red() + 0.587 * c_btn.green() + 0.114 * c_btn.blue()
+        ink = QColor("#0b0f14") if lum > 152 else QColor("white")
+    elif tint is not None:
+        ink = QColor(tint).lighter(130) if dark else QColor(tint).darker(170)
+    else:
+        ink = fg
     text(p, rect, label, ink, size, "Segoe UI Semibold", Qt.AlignCenter)
 
 
@@ -163,9 +169,15 @@ def bead(p, rect, dark, color=None, hover=False):
 
 
 def round_button(p, rect, glyph, fg, dark, color=None, hover=False):
-    """Круглая стеклянная кнопка со значком, как у «Таймера»; с цветом — главная (белый значок)."""
+    """Круглая стеклянная кнопка со значком, как у «Таймера»; с цветом — главная (контрастный значок)."""
     bead(p, rect, dark, color, hover=hover)
-    draw_glyph(p, glyph, rect.center(), QColor("white") if color is not None else fg)
+    if color is not None:
+        c_btn = QColor(color)
+        lum = 0.299 * c_btn.red() + 0.587 * c_btn.green() + 0.114 * c_btn.blue()
+        ink = QColor("#0b0f14") if lum > 152 else QColor("white")
+    else:
+        ink = fg
+    draw_glyph(p, glyph, rect.center(), ink)
 
 
 def draw_glyph(p, name, c, color):

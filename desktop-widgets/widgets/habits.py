@@ -35,6 +35,8 @@ class HabitsWidget(DesktopWidget):
         self.cfg.setdefault("items", [{"name": "Зарядка", "days": []}, {"name": "Чтение", "days": []},
                                       {"name": "Прогулка", "days": []}])
         self.dots = {}
+        self._hovered_dot = None
+        self.setMouseTracking(True)
         self.first = 0  # с какой привычки показываем: длинный список листается колесом
         self.room = 1
         self.timer = QTimer(self, interval=10 * 60 * 1000, timeout=self.update)  # полночь — новый день
@@ -61,6 +63,24 @@ class HabitsWidget(DesktopWidget):
             self.first = first
             self.update()
         event.accept()
+
+    def mouseMoveEvent(self, event):
+        super().mouseMoveEvent(event)
+        if self._drag is not None:
+            return
+        pos = event.position() / self.scale()
+        hit = next((k for k, rect in self.dots.items() if rect.contains(pos)), None)
+        if hit != self._hovered_dot:
+            self._hovered_dot = hit
+            self.setCursor(Qt.PointingHandCursor if hit is not None else Qt.ArrowCursor)
+            self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if self._hovered_dot is not None:
+            self._hovered_dot = None
+            self.unsetCursor()
+            self.update()
 
     def add_actions(self, menu):
         menu.addAction(tr("Добавить привычку…"), self.add_item)
@@ -138,11 +158,19 @@ class HabitsWidget(DesktopWidget):
             run = streak(set(item["days"]), today)
             kit.text(p, QRectF(x, y + 15, sx - x - 8, 13), tr("{} дн подряд").format(run) if run else tr("без серии"), dim, 10, elide=True)
             for j, day in enumerate(week):
+                key_dot = (i, day.isoformat())
                 rect = QRectF(sx + j * (d + gap), y + 3, d, d)
-                self.dots[(i, day.isoformat())] = rect.adjusted(-2, -3, 2, 3)
+                self.dots[key_dot] = rect.adjusted(-2, -3, 2, 3)
                 on = day.isoformat() in item["days"]
-                p.setBrush(color if on else track)
-                p.setPen(QPen(fg, 1.5) if j == 6 else Qt.NoPen)
+                hov = self._hovered_dot == key_dot
+                if on:
+                    halo = QColor(color)
+                    halo.setAlpha(85 if hov else 52)
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(halo)
+                    p.drawEllipse(rect.adjusted(-2.5, -2.5, 2.5, 2.5))
+                p.setBrush((color.lighter(112) if hov else color) if on else (QColor(255, 255, 255, 52 if dark else 150) if hov else track))
+                p.setPen(QPen(fg, 1.5) if j == 6 else (QPen(color, 1.2) if hov else Qt.NoPen))
                 p.drawEllipse(rect)
                 if on:  # галочка
                     tick = QColor("#10131a")

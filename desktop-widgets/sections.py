@@ -259,7 +259,9 @@ class IslandPage(QWidget):
                 ("calls", tr("Звонки"), tr("Discord, Telegram, Zoom…: время звонка, кто говорит, кнопка «сбросить».")),
                 ("notifications", tr("Уведомления"), tr("Telegram, Discord и другие: от кого и первая строка.")),
                 ("privacy", tr("Микрофон"), tr("Оранжевая точка, пока какая-то программа пишет с микрофона.")),
-                ("layout_toast", tr("Раскладка"), tr("Короткое «RU · Русский», когда меняешь язык ввода."))):
+                ("layout_toast", tr("Раскладка"), tr("Короткое «RU · Русский», когда меняешь язык ввода.")),
+                ("hoversage_drop", tr("AI-лимиты"), tr("Капля Hoversage справа от острова: клик открывает живые лимиты и токены.")),
+                ("quota_alerts", tr("Сигналы лимитов"), tr("Уведомление на острове, когда AI-провайдер подходит к лимиту или упирается в него."))):
             sw = Switch()
             sw.toggled.connect(lambda on, k=key: self.put(k, bool(on)))
             row = self.add_row(grid, row, text, sw, tip)

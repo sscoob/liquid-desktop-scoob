@@ -1238,5 +1238,18 @@
   "до заката {} ч {} мин": "{} h {} m to sunset",
   "до заката {} мин": "{} m to sunset",
   "до восхода {} ч {} мин": "{} h {} m to sunrise",
-  "до восхода {} мин": "{} m to sunrise"
+  "до восхода {} мин": "{} m to sunrise",
+  "AI-лимиты (Hoversage)": "AI Quotas (Hoversage)",
+  "Нет активных лимитов": "No active quota bars",
+  "AI-лимиты": "AI Quotas",
+  "Капля Hoversage справа от острова: клик открывает живые лимиты и токены.": "Hoversage drop on the right of the island: click to open live quotas and tokens.",
+  "Сигналы лимитов": "Quota alerts",
+  "Уведомление на острове, когда AI-провайдер подходит к лимиту или упирается в него.": "Alert on the island when an AI provider gets close to or hits its limit.",
+  "Капля Hoversage справа": "Hoversage drop on the right",
+  "Когда AI близок к лимиту": "When an AI is near its limit",
+  "Раскладки": "Layouts",
+  "Название раскладки:": "Layout name:",
+  "Сохранить текущую…": "Save current…",
+  "Скрыть все виджеты": "Hide all widgets",
+  "Вернуть виджеты": "Restore widgets"
 }

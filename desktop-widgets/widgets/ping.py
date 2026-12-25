@@ -118,31 +118,42 @@ class PingWidget(DesktopWidget):
             p.drawText(QRectF(r.left(), r.bottom() - 16, r.width(), 16), Qt.AlignLeft | Qt.AlignVCenter, line)
             return
 
-        # три цифры: Google, Cloudflare, Steam
+        # три цифры: Google, Cloudflare, Steam со светящимися точками статуса
         num.setPixelSize(20)
         col_w = r.width() / len(HOSTS)
         for i, (name, _, _) in enumerate(HOSTS):
             v = self.last[i]
             x = r.left() + i * col_w
             p.setFont(num)
-            p.setPen(fg if v is not None else dim)  # цифры — цветом текста, как у остальных; качество — точкой у подписи
+            p.setPen(fg if v is not None else dim)
             p.drawText(QRectF(x, r.top() + 30, col_w, 24), Qt.AlignLeft | Qt.AlignVCenter,
                        tr("{:.0f} мс").format(v) if v is not None else "—")
+            dc = QPointF(x + 3.5, r.top() + 62.0)
+            sc = quality(v)[1] if v is not None else dim
             p.setPen(Qt.NoPen)
-            p.setBrush(quality(v)[1] if v is not None else dim)
-            p.drawEllipse(QRectF(x, r.top() + 58.5, 7, 7))
+            if v is not None:
+                halo = QColor(sc)
+                halo.setAlpha(70)
+                p.setBrush(halo)
+                p.drawEllipse(dc, 5.5, 5.5)
+            p.setBrush(sc)
+            p.drawEllipse(dc, 3.2, 3.2)
             p.setFont(small)
             p.setPen(dim)
             p.drawText(QRectF(x + 12, r.top() + 55, col_w - 12, 14), Qt.AlignLeft | Qt.AlignVCenter, name)
 
-        # график лучшей задержки за минуту
+        # график лучшей задержки за минуту с сеткой и светящейся конечной точкой
         g = QRectF(r.left(), r.top() + 78, r.width(), r.bottom() - r.top() - 78)
         vals = list(self.history)
         known = [v for v in vals if v is not None]
         top = max(max(known) * 1.2 if known else 100, 60)
+        grid_c = QColor(fg)
+        grid_c.setAlpha(28)
+        p.setPen(QPen(grid_c, 1, Qt.DashLine))
+        p.drawLine(QPointF(g.left(), g.top() + g.height() * 0.5), QPointF(g.right(), g.top() + g.height() * 0.5))
         p.setPen(QPen(dim, 1, Qt.DotLine))
         p.drawLine(g.bottomLeft(), g.bottomRight())
-        pts = [QPointF(g.left() + g.width() * i / (SAMPLES - 1), g.bottom() - g.height() * min(v, top) / top)
+        pts = [QPointF(g.left() + g.width() * i / (SAMPLES - 1), g.bottom() - g.height() * min(v, top) / top * 0.92)
                for i, v in enumerate(vals) if v is not None]
         if len(pts) >= 2:
             line = QPainterPath(pts[0])
@@ -155,16 +166,24 @@ class PingWidget(DesktopWidget):
             fill.closeSubpath()
             grad = QLinearGradient(0, g.top(), 0, g.bottom())
             c1, c2 = QColor(BLUE), QColor(BLUE)
-            c1.setAlpha(90)
+            c1.setAlpha(95)
             c2.setAlpha(0)
             grad.setColorAt(0, c1)
             grad.setColorAt(1, c2)
             p.setPen(Qt.NoPen)
             p.setBrush(grad)
             p.drawPath(fill)
-            p.setPen(QPen(BLUE, 2))
+            p.setPen(QPen(BLUE, 2.0, Qt.SolidLine, Qt.RoundCap))
             p.setBrush(Qt.NoBrush)
             p.drawPath(line)
+            tip = pts[-1]
+            halo = QColor(BLUE)
+            halo.setAlpha(85)
+            p.setPen(Qt.NoPen)
+            p.setBrush(halo)
+            p.drawEllipse(tip, 5.2, 5.2)
+            p.setBrush(BLUE.lighter(120))
+            p.drawEllipse(tip, 2.6, 2.6)
         if known and None in vals[vals.index(known[0]):]:  # после первого замера были пропуски
             p.setPen(RED)
             p.setFont(small)

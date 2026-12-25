@@ -1,11 +1,12 @@
 """Прогресс: сколько прошло от года (кольцо), дня, недели и месяца. Считается без интернета."""
+import math
 from lang import tr
 import calendar
 import time
 from datetime import datetime
 
-from PySide6.QtCore import QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QPainter, QPen
 
 from core import DesktopWidget, grid
 from widgets import kit
@@ -48,6 +49,13 @@ class ProgressWidget(DesktopWidget):
         dark = bool(self.dark)
         day, week, month, year, left = fractions()
         c, R, tile = kit.ring_tile(r)
+        for i in range(12):
+            ang = math.radians(i * 30 - 90)
+            tk = QColor(fg)
+            tk.setAlpha(58 if i % 3 == 0 else 28)
+            p.setPen(QPen(tk, 1.3 if i % 3 == 0 else 1.0, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(c.x() + math.cos(ang) * (R + 7.5), c.y() + math.sin(ang) * (R + 7.5)),
+                       QPointF(c.x() + math.cos(ang) * (R + 10.5), c.y() + math.sin(ang) * (R + 10.5)))
         kit.ring(p, c, R, year, COLORS["year"], track, color2=QColor("#ff8a3d"))
         kit.ring_label(p, c, R, f"{year * 100:.0f}%", str(datetime.now().year), fg, dim)
         if self.shape() == "ring":
@@ -60,5 +68,6 @@ class ProgressWidget(DesktopWidget):
         for i, (label, frac, name) in enumerate(rows):
             y = r.top() + 46 + i * 36
             kit.text(p, QRectF(x, y, w, 16), label, fg)
-            kit.text(p, QRectF(x, y, w, 16), f"{frac * 100:.0f}%", dim, align=Qt.AlignRight | Qt.AlignVCenter)
-            kit.bar(p, QRectF(x, y + 19, w, 6), frac, COLORS[name], track)
+            kit.text(p, QRectF(x, y, w, 16), f"{frac * 100:.0f}%", dim, 12, "Bahnschrift SemiBold",
+                     Qt.AlignRight | Qt.AlignVCenter)
+            kit.bar(p, QRectF(x, y + 19, w, 6.5), frac, COLORS[name], track)

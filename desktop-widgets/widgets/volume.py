@@ -3,8 +3,9 @@ import applog
 from lang import tr
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
 
+import skins
 from core import DesktopWidget, activity, grid, open_uri
 from widgets import kit
 
@@ -76,6 +77,8 @@ class VolumeWidget(DesktopWidget):
         self.value, self.muted = 0.0, False
         self.track_rect = self.mute_rect = self.tile = None
         self.sliding = False
+        self._hovered = None
+        self.setMouseTracking(True)
         self.polls = 0
         self.timer = QTimer(self, interval=1000, timeout=self.poll)  # громкость могли поменять клавишами
         self.timer.start()
@@ -113,18 +116,43 @@ class VolumeWidget(DesktopWidget):
             return True
         return False
 
+    def jelly_busy(self):
+        return self.sliding
+
     def slide(self, pos):
         self.set_value((pos.x() - self.track_rect.left()) / self.track_rect.width())
 
     def mouseMoveEvent(self, event):
+        pos = event.position() / self.scale()
         if self.sliding:
-            self.slide(event.position() / self.scale())
-        else:
-            super().mouseMoveEvent(event)
+            self.slide(pos)
+            return
+        super().mouseMoveEvent(event)
+        if self._drag is not None:
+            return
+        hit = None
+        if self.mute_rect is not None and self.mute_rect.contains(pos):
+            hit = "mute"
+        elif self.track_rect is not None and self.track_rect.adjusted(-8, -12, 8, 12).contains(pos):
+            hit = "track"
+        if hit != self._hovered:
+            self._hovered = hit
+            self.setCursor(Qt.PointingHandCursor if hit is not None else Qt.ArrowCursor)
+            self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if self._hovered is not None:
+            self._hovered = None
+            self.unsetCursor()
+            self.update()
 
     def mouseReleaseEvent(self, event):
+        was = self.sliding
         self.sliding = False
         super().mouseReleaseEvent(event)
+        if was:
+            self.update()
 
     def wheelEvent(self, event):
         self.set_value(self.value + (0.02 if event.angleDelta().y() > 0 else -0.02))
@@ -144,12 +172,23 @@ class VolumeWidget(DesktopWidget):
 
         tile = QRectF(r.left() + 14, r.top() + 14, r.height() - 28, r.height() - 28)
         self.mute_rect = tile
-        grad = QLinearGradient(tile.topLeft(), tile.bottomLeft())
-        grad.setColorAt(0, QColor("#6b7280" if self.muted else "#7c5cff"))
-        grad.setColorAt(1, QColor("#3f4552" if self.muted else "#4338ca"))
+        hov_mute = self._hovered == "mute"
+        grad = QLinearGradient(tile.topLeft(), tile.bottomRight())
+        c0 = QColor("#6b7280" if self.muted else "#7c5cff")
+        c1 = QColor("#3f4552" if self.muted else "#4338ca")
+        if hov_mute:
+            c0, c1 = c0.lighter(110), c1.lighter(110)
+        grad.setColorAt(0, c0)
+        grad.setColorAt(1, c1)
+        tpath = QPainterPath()
+        tpath.addRoundedRect(tile, 22, 22)
         p.setPen(Qt.NoPen)
         p.setBrush(grad)
-        p.drawRoundedRect(tile, 22, 22)
+        p.drawPath(tpath)
+        skins.bevel(p, tpath, tile, True, 0.55)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 110 if hov_mute else 72), 1.0))
+        p.drawRoundedRect(tile.adjusted(0.5, 0.5, -0.5, -0.5), 21.5, 21.5)
         self._speaker(p, tile.center(), tile.width() * 0.5)
 
         x = tile.right() + 16
@@ -167,9 +206,23 @@ class VolumeWidget(DesktopWidget):
         self.track_rect = QRectF(x + 2, r.bottom() - 30, w - 4, 8)
         kit.bar(p, self.track_rect, self.value, kit.GRAY if self.muted else kit.ACCENT, track)
         knob = QPointF(self.track_rect.left() + self.track_rect.width() * self.value, self.track_rect.center().y())
-        p.setPen(QPen(QColor(0, 0, 0, 40), 1))
+        hot_knob = self.sliding or self._hovered == "track"
+        if hot_knob and not self.muted:
+            halo = QRadialGradient(knob, 16.0)
+            ac = QColor(kit.ACCENT)
+            ac.setAlpha(115 if self.sliding else 75)
+            halo.setColorAt(0.0, ac)
+            halo.setColorAt(1.0, QColor(ac.red(), ac.green(), ac.blue(), 0))
+            p.setPen(Qt.NoPen)
+            p.setBrush(halo)
+            p.drawEllipse(knob, 16.0, 16.0)
+        kr = 10.5 if hot_knob else 8.8
+        p.setPen(QPen(QColor(0, 0, 0, 48), 1.0))
         p.setBrush(QColor("white"))
-        p.drawEllipse(knob, 9, 9)
+        p.drawEllipse(knob, kr, kr)
+        p.setPen(Qt.NoPen)
+        p.setBrush(kit.GRAY if self.muted else kit.ACCENT)
+        p.drawEllipse(knob, 3.0 if hot_knob else 2.2, 3.0 if hot_knob else 2.2)
 
     def _speaker(self, p, c, s):
         white = QColor("white")

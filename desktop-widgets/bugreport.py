@@ -27,9 +27,9 @@ LOGS = [("widgets", os.path.join(HERE, "widgets.log")),
 def version():
     try:
         with open(os.path.join(PARENT, "version.json"), encoding="utf-8-sig") as f:
-            return "0.2.0 build " + str(json.load(f)["build"])
+            return "0.3.0 build " + str(json.load(f)["build"])
     except (OSError, ValueError, KeyError, TypeError):
-        return "0.2.0 from source"
+        return "0.3.0 from source"
 
 
 def windows():

@@ -43,7 +43,7 @@ from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetricsF, QGuiAp
                            QImage, QPainterPath, QPen, QPixmap)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QFrame, QGridLayout,
-                               QHBoxLayout, QLabel, QLineEdit,
+                               QHBoxLayout, QInputDialog, QLabel, QLineEdit,
                                QMenu, QScrollArea, QSlider, QStackedWidget, QSystemTrayIcon, QVBoxLayout,
                                QWidget)
 
@@ -2501,6 +2501,181 @@ class Catalog(DesktopWidget):
         config.save()
         return w
 
+    # ---------- раскладки и режим дзен (скрыть / вернуть все виджеты) ----------
+
+    def widget_class(self, key):
+        for cls in widgets.ALL:
+            if cls.key == key:
+                return cls
+        if "_" in key:
+            base, tail = key.rsplit("_", 1)
+            if base in widgets.COPYABLE and tail.isdigit() and int(tail) > 1:
+                copies = self.copy_list()
+                if int(tail) not in copies.get(base, []):
+                    copies.setdefault(base, []).append(int(tail))
+                    config.section("app")["copies"] = copies
+                return widgets.copy_class(base, int(tail))
+        return None
+
+    def layouts_dict(self):
+        raw = config.section("app").get("layouts")
+        return raw if isinstance(raw, dict) else {}
+
+    def save_layout(self, name):
+        name = str(name or "").strip()[:40]
+        if not name:
+            return False
+        snap_widgets = {}
+        for key, w in self.instances.items():
+            meta = {"x": int(w.x()), "y": int(w.y())}
+            if w.SHAPES:
+                meta["shape"] = w.shape()
+            if w.resizable() and w.base:
+                meta["scale"] = round(float(w.scale()), 2)
+            th = w.cfg.get("theme")
+            if th in ("auto", "dark", "light"):
+                meta["theme"] = th
+            snap_widgets[key] = meta
+        layouts = dict(self.layouts_dict())
+        layouts[name] = {"skin": skins.current_id(), "widgets": snap_widgets}
+        config.section("app")["layouts"] = layouts
+        config.save()
+        return True
+
+    def ask_save_layout(self):
+        name, ok = QInputDialog.getText(None, tr("Раскладки"), tr("Название раскладки:"))
+        if ok and name.strip():
+            self.save_layout(name)
+
+    def delete_layout(self, name):
+        layouts = dict(self.layouts_dict())
+        if name in layouts:
+            layouts.pop(name, None)
+            config.section("app")["layouts"] = layouts
+            config.save()
+            return True
+        return False
+
+    def apply_layout(self, name):
+        snap = self.layouts_dict().get(name)
+        if not isinstance(snap, dict) or not isinstance(snap.get("widgets"), dict):
+            return False
+        wanted = snap["widgets"]
+        app_cfg = config.section("app")
+        app_cfg.pop("zen_hidden", None)
+        skin = snap.get("skin")
+        if isinstance(skin, str) and skin in skins.SKINS:
+            core.set_skin(skin)
+        self._bulk_switching = True
+        try:
+            for key, w in list(self.instances.items()):
+                if key not in wanted:
+                    config.section(key)["visible"] = False
+                    w.close()
+            for key, meta in wanted.items():
+                if not isinstance(meta, dict):
+                    continue
+                sec = config.section(key)
+                if type(meta.get("x")) in (int, float) and type(meta.get("y")) in (int, float):
+                    sec["x"], sec["y"] = int(meta["x"]), int(meta["y"])
+                if isinstance(meta.get("shape"), str):
+                    sec["shape"] = meta["shape"]
+                if type(meta.get("scale")) in (int, float):
+                    sec["scale"] = float(meta["scale"])
+                if meta.get("theme") in ("auto", "dark", "light"):
+                    sec["theme"] = meta["theme"]
+                sec["visible"] = True
+                w = self.instances.get(key)
+                if w is not None:
+                    if w.SHAPES and meta.get("shape") in w.SHAPES and w.shape() != meta["shape"]:
+                        w.set_shape(meta["shape"])
+                    if w.resizable() and w.base and type(meta.get("scale")) in (int, float):
+                        sc = max(w.SIZES[0], min(w.SIZES[-1], float(meta["scale"])))
+                        if abs(w.scale() - sc) > 0.01:
+                            w.set_scale(sc)
+                    if meta.get("theme") in ("auto", "dark", "light"):
+                        w.set_theme(meta["theme"])
+                    if "x" in sec and "y" in sec:
+                        w.move(sec["x"], sec["y"])
+                        w.keep_on_screen(save=False)
+                        w.rebuild()
+                else:
+                    cls = self.widget_class(key)
+                    if cls is not None:
+                        try:
+                            self.spawn(cls)
+                        except Exception as err:
+                            applog.error("main.apply_layout", err)
+                            self.instances.pop(key, None)
+                            continue
+                for switch in self.switches(key):
+                    if not switch.isChecked():
+                        switch.set_quiet(True)
+            config.save()
+        finally:
+            self._bulk_switching = False
+        self.apply_sort(animate=False)
+        self.refresh_counts()
+        return True
+
+    def zen_active(self):
+        saved = config.section("app").get("zen_hidden")
+        return bool(isinstance(saved, list) and saved) and not self.instances
+
+    def toggle_zen(self):
+        app_cfg = config.section("app")
+        if self.instances:
+            keys = list(self.instances.keys())
+            app_cfg["zen_hidden"] = keys
+            self._bulk_switching = True
+            try:
+                for key, w in list(self.instances.items()):
+                    config.section(key)["visible"] = False
+                    w.close()
+                config.save()
+            finally:
+                self._bulk_switching = False
+            self.refresh_counts()
+            return True
+        saved = app_cfg.pop("zen_hidden", None)
+        if not isinstance(saved, list) or not saved:
+            return False
+        self._bulk_switching = True
+        try:
+            for key in saved:
+                cls = self.widget_class(key)
+                if cls is None:
+                    continue
+                try:
+                    self.spawn(cls)
+                except Exception as err:
+                    applog.error("main.toggle_zen", err)
+                    self.instances.pop(key, None)
+                    continue
+                for switch in self.switches(key):
+                    if not switch.isChecked():
+                        switch.set_quiet(True)
+            config.save()
+        finally:
+            self._bulk_switching = False
+        self.apply_sort(animate=False)
+        self.refresh_counts()
+        return False
+
+    def populate_layouts_menu(self, sub):
+        sub.clear()
+        layouts = self.layouts_dict()
+        if layouts:
+            for name, snap in layouts.items():
+                count = len(snap.get("widgets", {})) if isinstance(snap, dict) and isinstance(snap.get("widgets"), dict) else 0
+                sub.addAction(f"{name} ({count})", lambda n=name: self.apply_layout(n))
+            sub.addSeparator()
+        sub.addAction(tr("Сохранить текущую…"), self.ask_save_layout)
+        if layouts:
+            rem = sub.addMenu(tr("Удалить"))
+            for name in layouts:
+                rem.addAction(name, lambda n=name: self.delete_layout(n))
+
     # ---------- копии (несколько фото, несколько гифок) ----------
 
     def copy_list(self):
@@ -3056,7 +3231,8 @@ class Catalog(DesktopWidget):
     def closed(self, w):
         if self.quitting:
             return
-        if config.section(w.key).get("visible") and not getattr(w, "mod_unload", False):
+        if config.section(w.key).get("visible") and not getattr(w, "mod_unload", False) \
+                and not getattr(self, "_bulk_switching", False):
             # не сам пользователь (он сперва снимает visible) и не выключенный на ходу мод
             # кто закрыл виджет — в widgets.log: ловим случай, когда виджеты выключаются сами
             print(f"закрыт виджет {w.key}; стек:", file=sys.stderr)
@@ -3628,6 +3804,13 @@ def main():
     menu = QMenu()
     menu.addAction(tr("Открыть"), catalog.open)
     core.skin_menu(menu)
+    layouts_sub = menu.addMenu(tr("Раскладки"))
+    layouts_sub.aboutToShow.connect(lambda: catalog.populate_layouts_menu(layouts_sub))
+    zen_act = menu.addAction(tr("Скрыть все виджеты"), catalog.toggle_zen)
+    def _sync_zen():
+        zen_act.setText(tr("Вернуть виджеты") if catalog.zen_active() else tr("Скрыть все виджеты"))
+        zen_act.setEnabled(bool(catalog.instances) or catalog.zen_active())
+    menu.aboutToShow.connect(_sync_zen)
     menu.addAction(tr("Обновить виджеты"), catalog.refresh_widgets)
     menu.addAction(tr("Сообщить об ошибке"), lambda: bugreport.report_zip(tray))
     menu.addAction(tr("Сообщить на GitHub"), bugreport.report)

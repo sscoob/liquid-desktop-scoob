@@ -35,6 +35,14 @@ DAYS = [tr("пн"), tr("вт"), tr("ср"), tr("чт"), tr("пт"), tr("сб"), 
 WIND = [tr("С"), tr("СВ"), tr("В"), tr("ЮВ"), tr("Ю"), tr("ЮЗ"), tr("З"), tr("СЗ")]  # откуда дует
 
 
+def fmt_temp(val):
+    """Format temperature cleanly: +29° in Russian, 29° in English/international, -5° everywhere."""
+    t = round(val)
+    if LANG == "ru" and t > 0:
+        return f"+{t}°"
+    return f"{t}°"
+
+
 def valid_key(key):
     """Похоже ли на ключ API: одна строка без пробелов (а не, скажем, вставленный пример кода)."""
     return bool(key) and len(key) < 100 and not any(c.isspace() for c in key)
@@ -753,7 +761,7 @@ class WeatherWidget(DesktopWidget):
         self.set_head_chip(tr("сейчас"), kit.GREEN)
         self.set_city(data["name"])
         self.icon.setPixmap(icons.pixmap(icons.weather_kind(now["code"], now["is_day"]), 52))
-        self.temp.setText(f"{now['temp']:+.0f}°")
+        self.temp.setText(fmt_temp(now["temp"]))
         self.info.setText(now["text"].capitalize())
         d0 = data.get("daily", {})
         sunrise, sunset = (d0.get("sunrise") or [""])[0], (d0.get("sunset") or [""])[0]
@@ -779,7 +787,7 @@ class WeatherWidget(DesktopWidget):
                           alignment=Qt.AlignCenter)
             pic = QLabel(alignment=Qt.AlignCenter)
             pic.setPixmap(icons.pixmap(icons.weather_kind(d["weather_code"][i]), 24))
-            temps = QLabel(f"{d['temperature_2m_max'][i]:+.0f}° / {d['temperature_2m_min'][i]:+.0f}°",
+            temps = QLabel(f"{fmt_temp(d['temperature_2m_max'][i])} / {fmt_temp(d['temperature_2m_min'][i])}",
                            objectName="dim", alignment=Qt.AlignCenter)
             for lbl in (name, temps):
                 lbl.setStyleSheet("font-size: 12px;")
@@ -808,7 +816,7 @@ class WeatherWidget(DesktopWidget):
             feels = cur["apparent_temperature"] + bias
         cells = []
         if feels is not None:
-            cells.append((tr("ощущается"), f"{feels:+.0f}°"))
+            cells.append((tr("ощущается"), fmt_temp(feels)))
         if cur.get("pressure_msl") is not None:
             cells.append((tr("давление"), tr("{:.0f} мм").format(cur['pressure_msl'] * 0.750062)))
         wind = tr("штиль") if now["wind"] < 0.5 else tr("{:.0f} м/с").format(now['wind'])
@@ -865,7 +873,7 @@ class WeatherWidget(DesktopWidget):
             pic = QLabel(alignment=Qt.AlignCenter)
             day = h.get("is_day", [1] * len(h["time"]))[i]
             pic.setPixmap(icons.pixmap(icons.weather_kind(h["weather_code"][i], day), 20))
-            temp = QLabel(f"{h['temperature_2m'][i] + bias:+.0f}°", alignment=Qt.AlignCenter)
+            temp = QLabel(fmt_temp(h["temperature_2m"][i] + bias), alignment=Qt.AlignCenter)
             temp.setStyleSheet("font-size: 12px; font-weight: 600;")
             col.addWidget(t)
             col.addWidget(pic)

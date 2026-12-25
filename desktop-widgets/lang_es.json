@@ -1238,5 +1238,18 @@
   "до заката {} ч {} мин": "{} h {} m para el ocaso",
   "до заката {} мин": "{} m para el ocaso",
   "до восхода {} ч {} мин": "{} h {} m para el alba",
-  "до восхода {} мин": "{} m para el alba"
+  "до восхода {} мин": "{} m para el alba",
+  "AI-лимиты (Hoversage)": "Cuotas de IA (Hoversage)",
+  "Нет активных лимитов": "Sin cuotas activas",
+  "AI-лимиты": "Cuotas de IA",
+  "Капля Hoversage справа от острова: клик открывает живые лимиты и токены.": "Gota de Hoversage a la derecha de la isla: clic para abrir cuotas y tokens en vivo.",
+  "Сигналы лимитов": "Alertas de cuota",
+  "Уведомление на острове, когда AI-провайдер подходит к лимиту или упирается в него.": "Aviso en la isla cuando un proveedor de IA se acerca o llega a su límite.",
+  "Капля Hoversage справа": "Gota de Hoversage a la derecha",
+  "Когда AI близок к лимиту": "Cuando la IA se acerca al límite",
+  "Раскладки": "Diseños",
+  "Название раскладки:": "Nombre del diseño:",
+  "Сохранить текущую…": "Guardar actual…",
+  "Скрыть все виджеты": "Ocultar todos los widgets",
+  "Вернуть виджеты": "Restaurar widgets"
 }

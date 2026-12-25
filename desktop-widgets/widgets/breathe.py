@@ -5,7 +5,7 @@ import math
 import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtGui import QColor, QPainter, QRadialGradient
 
 from core import DesktopWidget, activity, grid
 from widgets import kit
@@ -39,7 +39,28 @@ class BreatheWidget(DesktopWidget):
         super().__init__(**kw)
         self.apply_shape()
         self.started = None
+        self._btn_rect = None
+        self._hover_btn = False
+        self.setMouseTracking(True)
         self.timer = QTimer(self, interval=33, timeout=self.tick)
+
+    def mouseMoveEvent(self, event):
+        super().mouseMoveEvent(event)
+        if self._drag is not None:
+            return
+        pos = event.position() / self.scale()
+        hov = self._btn_rect is not None and self._btn_rect.contains(pos)
+        if hov != self._hover_btn:
+            self._hover_btn = hov
+            self.setCursor(Qt.PointingHandCursor if hov else Qt.ArrowCursor)
+            self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if self._hover_btn:
+            self._hover_btn = False
+            self.unsetCursor()
+            self.update()
 
     def tap(self, pos):
         if self.started is None:
@@ -79,6 +100,19 @@ class BreatheWidget(DesktopWidget):
         else:
             name, size, left = breath(time.time() - self.started)
             name, big = name.lower(), str(math.ceil(left))
+            # Pulsing calm breathing aura orb inside the ring
+            orb_r = R * (0.42 + 0.56 * size)
+            aura = QRadialGradient(c, orb_r)
+            c_in = QColor(TEAL)
+            c_in.setAlpha(int((72 if dark else 58) * (0.35 + 0.65 * size)))
+            c_mid = QColor(GREEN)
+            c_mid.setAlpha(int((28 if dark else 22) * size))
+            aura.setColorAt(0.0, c_in)
+            aura.setColorAt(0.65, c_mid)
+            aura.setColorAt(1.0, QColor(TEAL.red(), TEAL.green(), TEAL.blue(), 0))
+            p.setPen(Qt.NoPen)
+            p.setBrush(aura)
+            p.drawEllipse(c, orb_r, orb_r)
         kit.ring(p, c, R, size, TEAL, track, 11, GREEN)
         kit.text(p, QRectF(c.x() - R, c.y() - R * 0.4, 2 * R, R * 0.6), big, fg, int(R * 0.5), "Bahnschrift SemiBold",
                  Qt.AlignCenter)
@@ -86,7 +120,8 @@ class BreatheWidget(DesktopWidget):
 
         y = r.bottom() - 26
         running = self.started is not None
-        kit.round_button(p, QRectF(c.x() - 19, y - 19, 38, 38), "stop" if running else "play", fg, dark, kit.ACCENT)
+        self._btn_rect = QRectF(c.x() - 19, y - 19, 38, 38)
+        kit.round_button(p, self._btn_rect, "stop" if running else "play", fg, dark, kit.ACCENT, hover=self._hover_btn)
         if running:  # сколько осталось от сеанса — тонкой полоской по бокам от кнопки
             remain = max(0.0, SESSION - (time.time() - self.started)) / SESSION
             kit.bar(p, QRectF(r.left() + 16, y - 2, c.x() - 19 - 10 - r.left() - 16, 4), remain, TEAL, track)
