@@ -73,11 +73,17 @@ class Privacy:
 
     def _exe(self, pid):
         if pid not in self.names:
-            try:
-                import psutil
-                self.names[pid] = os.path.splitext(psutil.Process(pid).name())[0].lower()
-            except Exception:
-                self.names[pid] = ""
+            name = ""
+            h = _kernel32.OpenProcess(0x1000, False, int(pid))
+            if h:
+                try:
+                    buf = ctypes.create_unicode_buffer(260)
+                    sz = wt.DWORD(260)
+                    if _kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                        name = os.path.splitext(os.path.basename(buf.value))[0].lower()
+                finally:
+                    _kernel32.CloseHandle(h)
+            self.names[pid] = name
             if len(self.names) > 500:
                 self.names.clear()
         return self.names[pid]
@@ -200,6 +206,10 @@ _user32.GetWindowThreadProcessId.restype = wt.DWORD
 _user32.GetKeyboardLayout.argtypes = [wt.DWORD]
 _user32.GetKeyboardLayout.restype = ctypes.c_void_p
 _kernel32.GetLocaleInfoW.argtypes = [wt.DWORD, wt.DWORD, wt.LPWSTR, ctypes.c_int]
+_kernel32.OpenProcess.restype = wt.HANDLE
+_kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+_kernel32.CloseHandle.argtypes = [wt.HANDLE]
+_kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
 
 
 def _locale(lcid, what):
@@ -245,13 +255,15 @@ class Watcher:
         priv, voices, notes, last, last_n = Privacy(), Voices(), Notifications(), 0.0, 0.0
         while self.alive:
             now = time.monotonic()
-            if now - last >= 1.0:
+            call = self.state.get("call")
+            priv_gap = 1.0 if call else 1.5
+            if now - last >= priv_gap:
                 last = now
                 try:
                     self.state = priv.read()
                 except Exception as _err:
                     applog.error("sense.Watcher._run", _err)
-            if now - last_n >= 1.5:
+            if now - last_n >= 2.0:
                 last_n = now
                 try:
                     self.notes.extend(notes.read())
@@ -266,7 +278,7 @@ class Watcher:
                 if self.them or self.me:
                     voices.drop()
                     self.them = self.me = 0.0
-                time.sleep(0.5)
+                time.sleep(1.0)
 
 
 # ---------- уведомления ----------
@@ -303,11 +315,26 @@ class Notifications:
 
     def __init__(self):
         self.last = None   # номер последнего виденного (при запуске старые не показываем)
+        self._db_sig = None
+
+    def _sig(self):
+        out = []
+        for path in (NOTIF_DB, NOTIF_DB + "-wal"):
+            try:
+                st = os.stat(path)
+                out.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                out.append(None)
+        return tuple(out)
 
     def read(self):
-        import sqlite3
-        if not os.path.exists(NOTIF_DB):
+        sig = self._sig()
+        if sig[0] is None:
             return []
+        if self.last is not None and sig == self._db_sig:
+            return []  # DB and WAL untouched since last check — skip SQLite open/query!
+        self._db_sig = sig
+        import sqlite3
         try:
             con = sqlite3.connect(f"file:{NOTIF_DB}?mode=ro", uri=True, timeout=0.5)
         except sqlite3.Error:

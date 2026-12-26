@@ -12,6 +12,8 @@ promo/
 
 # Portable build output / Сборка портативной версии
 build/
+target/
+desktop-widgets/rust_glass/target/
 
 # Runtime files / Служебные файлы во время работы
 weather_alert.json

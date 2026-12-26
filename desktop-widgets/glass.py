@@ -18,7 +18,6 @@ from ctypes import wintypes as wt
 from functools import lru_cache
 
 import numpy as np
-import psutil
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter
 import skins
@@ -390,14 +389,71 @@ def capture(win, monitor, inset, w, h, dpr):
 _WPE = {"at": 0.0, "wins": []}
 
 
+class _PE32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),
+        ("th32DefaultHeapID", ctypes.c_void_p), ("th32ModuleID", wt.DWORD),
+        ("cntThreads", wt.DWORD), ("th32ParentProcessID", wt.DWORD),
+        ("pcPriClassBase", wt.LONG), ("dwFlags", wt.DWORD), ("szExeFile", wt.WCHAR * 260),
+    ]
+
+
+_k32_th = ctypes.WinDLL("kernel32")
+_k32_th.CreateToolhelp32Snapshot.restype = wt.HANDLE
+_k32_th.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+_k32_th.Process32FirstW.restype = wt.BOOL
+_k32_th.Process32FirstW.argtypes = [wt.HANDLE, ctypes.c_void_p]
+_k32_th.Process32NextW.restype = wt.BOOL
+_k32_th.Process32NextW.argtypes = [wt.HANDLE, ctypes.c_void_p]
+_k32_th.OpenProcess.restype = wt.HANDLE
+_k32_th.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+_k32_th.QueryFullProcessImageNameW.restype = wt.BOOL
+_k32_th.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+_k32_th.CloseHandle.argtypes = [wt.HANDLE]
+_INVALID_HANDLE = ctypes.c_void_p(-1).value
+
+
+def _pids_by_name(names):
+    """Fast Win32 Toolhelp snapshot returning matching PIDs without psutil overhead."""
+    snap = _k32_th.CreateToolhelp32Snapshot(0x00000002, 0)
+    if not snap or snap == _INVALID_HANDLE:
+        return set()
+    out = set()
+    try:
+        pe = _PE32W()
+        pe.dwSize = ctypes.sizeof(_PE32W)
+        ok = _k32_th.Process32FirstW(snap, ctypes.byref(pe))
+        while ok:
+            if pe.szExeFile.lower() in names:
+                out.add(int(pe.th32ProcessID))
+            ok = _k32_th.Process32NextW(snap, ctypes.byref(pe))
+    finally:
+        _k32_th.CloseHandle(snap)
+    return out
+
+
+def _exe_of_pid(pid):
+    """Query full executable path for a PID using Win32 QueryFullProcessImageNameW."""
+    h = _k32_th.OpenProcess(0x1000, False, int(pid))
+    if not h:
+        return None
+    try:
+        buf = ctypes.create_unicode_buffer(520)
+        size = wt.DWORD(520)
+        if _k32_th.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return buf.value
+    finally:
+        _k32_th.CloseHandle(h)
+    return None
+
+
 def wpe_windows():
     """[(hwnd, (l, t, r, b))] — видимые большие окна процесса живых обоев (физ. пиксели); раз в 2 с заново."""
     now = time.monotonic()
     if now - _WPE["at"] < 2.0:
         return _WPE["wins"]
     _WPE["at"] = now
-    pids = {p.pid for p in psutil.process_iter(["name"])
-            if (p.info["name"] or "").lower() in ("wallpaper32.exe", "wallpaper64.exe")}
+    pids = _pids_by_name({"wallpaper32.exe", "wallpaper64.exe"})
     out = []
     if pids:
         pid = wt.DWORD()
@@ -659,9 +715,8 @@ def wpe_preview(index):
         now = time.monotonic()
         if now - _WPE_CFG["at"] > 5.0:  # процессы перебираем не чаще раза в 5 с
             _WPE_CFG["at"] = now
-            _WPE_CFG["exe"] = next((p.info["exe"] for p in psutil.process_iter(["name", "exe"])
-                                    if (p.info["name"] or "").lower() in ("wallpaper32.exe", "wallpaper64.exe")
-                                    and p.info["exe"]), None)
+            _WPE_CFG["exe"] = next((exe for pid in _pids_by_name({"wallpaper32.exe", "wallpaper64.exe"})
+                                    if (exe := _exe_of_pid(pid))), None)
         exe = _WPE_CFG["exe"]
         if not exe:
             return ""
@@ -734,20 +789,24 @@ _wpe_prev = {}
 
 
 def from_wallpaper(screen_geo, card, index=None):
-    """Кусок обоев под карточкой с запасом PAD (логические пиксели, QRect). index — номер монитора: если
-    запущены живые обои, берём превью их обоев на этом мониторе (иначе стекло было бы в цветах обоев Windows,
-    которых под живыми не видно)."""
+    """Кусок обоев под карточкой с запасом PAD (уменьшен в BLUR_SCALE раз — ровно под размер размытия,
+    16× меньше ОЗУ и без повторного _resize на каждый кадр)."""
+    sw = max(4, screen_geo.width() // BLUR_SCALE)
+    sh = max(4, screen_geo.height() // BLUR_SCALE)
     path = wpe_preview(index) if index is not None and live_wallpaper_running() else ""
     if path:
         preview = _wpe_prev.get(path)
         if preview is None:
             _wpe_prev.clear()
             preview = _wpe_prev[path] = WpePreview(path)
-        arr = preview.for_screen(screen_geo.width(), screen_geo.height())
+        arr = preview.for_screen(sw, sh)
     else:
-        arr = wallpaper.for_screen(screen_geo.width(), screen_geo.height())
-    return _crop(arr, card.x() - screen_geo.x() - PAD, card.y() - screen_geo.y() - PAD,
-                 card.width() + 2 * PAD, card.height() + 2 * PAD)
+        arr = wallpaper.for_screen(sw, sh)
+    Ws = max(1, (card.width() + 2 * PAD) // BLUR_SCALE)
+    Hs = max(1, (card.height() + 2 * PAD) // BLUR_SCALE)
+    sx = round((card.x() - screen_geo.x() - PAD) / BLUR_SCALE)
+    sy = round((card.y() - screen_geo.y() - PAD) / BLUR_SCALE)
+    return _crop(arr, sx, sy, Ws, Hs)
 
 
 def _crop(arr, x, y, w, h):
@@ -790,7 +849,7 @@ def rounded_sdf(w, h, radius, ox=0.0, oy=0.0):
     return outside + np.minimum(np.maximum(px, py), 0) - radius
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=12)
 def _geometry(w, h, radius):
     """Всё, что зависит только от размера: полоса у края, откуда её пиксели берут цвет
     (с преломлением), маска скругления."""
@@ -1267,10 +1326,7 @@ def above_desktop(own):
 def live_wallpaper_running():
     """Запущены живые обои (Wallpaper Engine)? Они рисуют видео поверх всего в слое обоев —
     под ярлыками тогда ничего не видно."""
-    for p in psutil.process_iter(["name"]):
-        if (p.info["name"] or "").lower() in ("wallpaper32.exe", "wallpaper64.exe"):
-            return True
-    return False
+    return bool(_pids_by_name({"wallpaper32.exe", "wallpaper64.exe"}))
 
 
 # «Видно в стримах» — «Только пока открыт OBS»: программы для стримов и записи экрана
@@ -1285,8 +1341,7 @@ def streaming_app_running(max_age=3.0):
     if now - _STREAM["at"] > max_age:
         _STREAM["at"] = now
         try:
-            import psutil
-            _STREAM["on"] = any((p.info["name"] or "").lower() in STREAM_APPS for p in psutil.process_iter(["name"]))
+            _STREAM["on"] = bool(_pids_by_name(STREAM_APPS))
         except Exception:
             pass
     return _STREAM["on"]
@@ -1409,9 +1464,14 @@ class Pin:
         self._free_bitmap()
 
 
-@lru_cache(maxsize=48)
+@lru_cache(maxsize=24)
 def render_shadow(w, h, radius, margin, dark):
     """Мягкая двухслойная тень под карточкой (глубокая мягкая + чёткая контактная) для объёмной посадки."""
+    if _rust is not None and hasattr(_rust, "shadow"):
+        try:
+            return to_image(_rust.shadow(int(w), int(h), float(radius), int(margin), bool(dark)))
+        except Exception:
+            pass
     W, H = w + 2 * margin, h + 2 * margin
     # Ambient shadow blurred at half resolution + C++ smooth upscale (~10ms total vs 100ms+ full-res blur)
     sw, sh = max(2, (W + 1) // 2), max(2, (H + 1) // 2)

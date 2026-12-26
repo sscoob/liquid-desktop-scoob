@@ -7,36 +7,43 @@ import psutil
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter
 
-from core import DesktopWidget, activity, grid, open_uri
+from core import POOL, DesktopWidget, activity, grid, open_uri
 from widgets import kit
 
 COLORS = [QColor(c) for c in ("#60a5fa", "#a78bfa", "#f472b6", "#fbbf24", "#34d399", "#22d3ee")]
+_PROC_LOCK = threading.Lock()
+_PROC_BUF = [None, 1 << 20]  # reusable NtQuerySystemInformation buffer (avoids multi-MB churn every 5s)
 
 
 def _all_memory():
-    """[(имя, рабочий набор байт)] всех процессов одним вызовом NtQuerySystemInformation — ~3 мс.
-    psutil.process_iter(memory_info) открывает каждый процесс, к закрытым идёт обходом — ~370 мс на 240 процессов,
-    и всё это время держит GIL: окна программы подвисали, хоть чтение и в своём потоке."""
-    size = 1 << 20
-    while True:
-        buf = ctypes.create_string_buffer(size)
-        need = ctypes.c_ulong()
-        st = ctypes.windll.ntdll.NtQuerySystemInformation(5, buf, size, ctypes.byref(need)) & 0xFFFFFFFF
-        if st == 0:
-            break
-        if st != 0xC0000004 or size > 64 << 20:  # не «мал буфер» — не выйдет
-            raise OSError(st)
-        size = max(size * 2, need.value + 65536)
-    raw, off, out = buf.raw, 0, []
-    while True:  # SYSTEM_PROCESS_INFORMATION, x64: имя — UNICODE_STRING на 0x38, WorkingSetSize на 0x90
-        nxt = int.from_bytes(raw[off:off + 4], "little")
-        ln = int.from_bytes(raw[off + 0x38:off + 0x3A], "little")
-        ptr = int.from_bytes(raw[off + 0x40:off + 0x48], "little")
-        if ptr and ln:
-            out.append((ctypes.wstring_at(ptr, ln // 2), int.from_bytes(raw[off + 0x90:off + 0x98], "little")))
-        if not nxt:
-            return out
-        off += nxt
+    """[(имя, рабочий набор байт)] всех процессов одним вызовом NtQuerySystemInformation — ~2 мс.
+    Reuses a single ctypes buffer + memoryview to avoid allocating & copying 2–4 MB every 5 seconds."""
+    with _PROC_LOCK:
+        buf, size = _PROC_BUF
+        if buf is None:
+            buf = ctypes.create_string_buffer(size)
+            _PROC_BUF[0] = buf
+        while True:
+            need = ctypes.c_ulong()
+            st = ctypes.windll.ntdll.NtQuerySystemInformation(5, buf, size, ctypes.byref(need)) & 0xFFFFFFFF
+            if st == 0:
+                break
+            if st != 0xC0000004 or size > 64 << 20:  # не «мал буфер» — не выйдет
+                raise OSError(st)
+            size = max(size * 2, need.value + 65536)
+            buf = ctypes.create_string_buffer(size)
+            _PROC_BUF[0], _PROC_BUF[1] = buf, size
+        raw = memoryview(buf)
+        off, out = 0, []
+        while True:  # SYSTEM_PROCESS_INFORMATION, x64: имя — UNICODE_STRING на 0x38, WorkingSetSize на 0x90
+            nxt = int.from_bytes(raw[off:off + 4], "little")
+            ln = int.from_bytes(raw[off + 0x38:off + 0x3A], "little")
+            ptr = int.from_bytes(raw[off + 0x40:off + 0x48], "little")
+            if ptr and ln:
+                out.append((ctypes.wstring_at(ptr, ln // 2), int.from_bytes(raw[off + 0x90:off + 0x98], "little")))
+            if not nxt:
+                return out
+            off += nxt
 
 
 def _all_memory_psutil():
@@ -110,7 +117,7 @@ class ProcessesWidget(DesktopWidget):
         if self.busy_read or (not force and activity.covered(self)):
             return
         self.busy_read = True
-        threading.Thread(target=self._read, daemon=True).start()  # обход процессов — десятки мс, не в главном потоке
+        POOL.submit(self._read)
 
     def _read(self):
         rows, percent = top_memory(12)

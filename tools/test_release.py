@@ -100,16 +100,47 @@ def check_widgets(catalog):
     import core
     import widgets
     import glass
+    import ctypes
+    import numpy as np
     from PySide6.QtCore import Qt, QPoint
     from PySide6.QtTest import QTest
 
+    # v0.5.0: --tray boot must keep Settings Hub UI deferred and avoid eagerly importing all 39 widgets.
+    assert catalog._ui_built is False
+    assert len(widgets._loaded) < len(widgets.REGISTRY)
     assert core.stream_mode() and catalog.on_shots.isChecked()
+    assert catalog._ui_built is True
     assert all(affinity(w) == 0 for w in catalog.instances.values())
     assert {"player", "clipboard"} <= set(catalog.instances)
     if os.getenv("LIQUID_NO_RUST"):
         assert glass._rust is None
     elif any(Path.cwd().glob("liquid_glass.cp312-*.pyd")):
         assert glass._rust is not None
+        assert glass._rust.VERSION == "0.5.0"
+        sh_arr = glass._rust.shadow(160, 120, 26.0, 18, True)
+        assert sh_arr.shape == (156, 196, 4) and int(sh_arr[..., 3].max()) > 40
+        fr_arr, fr_lum = glass._rust.frosted(np.full((24, 64, 3), 120, np.uint8), 3.0, 50.0, 1, True)
+        assert fr_arr.shape == (24, 64, 3) and 0.0 <= float(fr_lum) <= 1.0
+    sh_img = glass.render_shadow(160, 120, 26, 18, True)
+    assert not sh_img.isNull() and sh_img.width() == 196 and sh_img.height() == 156
+    # Verify deferred sections build cleanly when opened.
+    catalog.show_section("island")
+    catalog.show_section("settings")
+    catalog.show_section("widgets")
+    # Verify Hoversage vector chevron does not trigger DirectWrite's +678 font-file handle spike.
+    _hc_fn = ctypes.windll.kernel32.GetProcessHandleCount
+    _hc_fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    _h_before, _h_after = ctypes.c_uint32(), ctypes.c_uint32()
+    _self_proc = ctypes.windll.kernel32.GetCurrentProcess()
+    _hc_fn(_self_proc, ctypes.byref(_h_before))
+    _hs_probe = widgets.HoversageWidget()
+    _hs_probe.set_dark(True)
+    _hs_probe.update_flat()
+    assert not _hs_probe.grab().isNull()
+    _hc_fn(_self_proc, ctypes.byref(_h_after))
+    assert int(_h_after.value) - int(_h_before.value) < 120, (_h_before.value, _h_after.value)
+    _hs_probe.close()
+    _hs_probe.deleteLater()
     clock = catalog.instances["clock"]
     assert affinity(clock) == 0 and clock.glass_img is not None
     assert clock.isVisible() and not clock.isMinimized()
@@ -980,6 +1011,19 @@ def check_cluster(w):
         assert not w.over_island(QPointF(w._center_x, 15))
         w.items = []
         assert w.primary() == (None, None) and w.third is None
+        # v0.5.0: static collapsed clock must settle and stop the animation timer (0 idle wakeups).
+        di.settings.data["line"] = False
+        w.ripples.clear()
+        settle(["clock"], False)
+        w.step()
+        assert not w.anim.isActive(), "static collapsed clock kept anim timer active"
+        # v0.5.0: Notifications.read() must skip SQLite open when DB/WAL stat signature is unchanged.
+        import sense as di_sense
+        if os.path.exists(di_sense.NOTIF_DB):
+            n_reader = di_sense.Notifications()
+            n_reader.read()
+            with patch.object(di_sense.sqlite3, "connect", side_effect=AssertionError("unexpected sqlite open")):
+                assert n_reader.read() == []
     w.poll()
 
 
@@ -1002,10 +1046,10 @@ def check_release():
     assert repo in bugreport.build_url()
     assert not hasattr(bugreport, "support")
     import applog
-    assert "0.4.0" in bugreport.version() and applog._version(str(Path.cwd())).startswith("0.4.0 ")
-    assert "AppVersion=0.4.0 " in installer and "AppVerName=Liquid Desktop Scoob 0.4.0" in installer
-    assert '"version":"0.4.0"' in (ROOT / "tools/make_portable.ps1").read_text("utf-8")
-    assert "version-0.4.0-" in (ROOT / "README.md").read_text("utf-8")
+    assert "0.5.0" in bugreport.version() and applog._version(str(Path.cwd())).startswith("0.5.0 ")
+    assert "AppVersion=0.5.0 " in installer and "AppVerName=Liquid Desktop Scoob 0.5.0" in installer
+    assert '"version":"0.5.0"' in (ROOT / "tools/make_portable.ps1").read_text("utf-8")
+    assert "version-0.5.0-" in (ROOT / "README.md").read_text("utf-8")
     for shared in ("applog.py", "skins.py", "lang.py", "ipc.py", "lang_en.json", "lang_es.json", "lang_uk.json"):
         assert (ROOT / WIDGETS / shared).read_bytes() == (ROOT / ISLAND / shared).read_bytes(), f"out of sync: {shared}"
     assert mods.check_entry(json.loads((ROOT / "mods/index.json").read_text("utf-8"))["mods"][0])

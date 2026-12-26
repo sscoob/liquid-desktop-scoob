@@ -1,5 +1,6 @@
 """Общее рисование новых виджетов — те же размеры и приёмы, что у старых («Вода», «Таймер», «Луна»):
 цвета текста, шрифты, плашка-чип, кольцо в плитке слева, круглые стеклянные кнопки со значками, полоска."""
+from functools import lru_cache
 import skins
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QConicalGradient, QFont, QFontMetricsF, QPen
@@ -30,10 +31,16 @@ def ink(widget):
     return fg, dim, track
 
 
+@lru_cache(maxsize=64)
 def font(size, family="Segoe UI"):
     f = QFont(family)
     f.setPixelSize(size)
     return f
+
+
+@lru_cache(maxsize=64)
+def _fm(size, family="Segoe UI"):
+    return QFontMetricsF(font(size, family))
 
 
 def text(p, rect, value, color, size=12, family="Segoe UI", align=Qt.AlignLeft | Qt.AlignVCenter, elide=False):
@@ -41,14 +48,14 @@ def text(p, rect, value, color, size=12, family="Segoe UI", align=Qt.AlignLeft |
     p.setFont(f)
     p.setPen(color)
     if elide:
-        value = QFontMetricsF(f).elidedText(value, Qt.ElideRight, rect.width())
+        value = _fm(size, family).elidedText(value, Qt.ElideRight, rect.width())
     p.drawText(rect, align, value)
 
 
 def chip(p, r, label, color, dark):
     """Плашка состояния в правом верхнем углу карточки r. Возвращает её ширину (заголовку — оставшееся)."""
     f = font(11, "Segoe UI Semibold")
-    w = QFontMetricsF(f).horizontalAdvance(label) + 24
+    w = _fm(11, "Segoe UI Semibold").horizontalAdvance(label) + 24
     pill = QRectF(r.right() - 16 - w, r.top() + 15, w, 20)
     bg = QColor(color)
     bg.setAlpha(48 if dark else 58)

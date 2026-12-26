@@ -26,6 +26,7 @@ if "--tray" in _sys.argv and "--cmd" not in _sys.argv and "--restart" not in _sy
 
 import ctypes
 import ctypes.wintypes
+import gc
 import hashlib
 import math
 import json
@@ -55,11 +56,6 @@ import skins
 import core
 import glass
 import icons
-import page_island
-import page_mods
-import page_themes
-import page_weather
-import pagekit
 import sections
 import widgets
 from core import RADIUS, ROOT, SHADOW, DesktopWidget, activity, config
@@ -1523,7 +1519,40 @@ class Catalog(DesktopWidget):
         клик попадал бы не туда, куда нарисовано (так и было: вкладка «Темы» сжималась, ползунок не ловился)."""
         return False
 
+    _SETTINGS_ATTRS = frozenset({
+        "autostart_both", "autostart_widgets", "autostart", "autostart_island",
+        "game_pause", "on_shots", "streams_auto", "lang", "theme_all", "acrylic",
+        "boost", "boost_warn", "glass_labels", "settings_page", "settings_stage",
+    })
+    _UI_ATTRS = frozenset({
+        "pages", "section_bar", "update_btn", "title_label", "sub_label",
+        "gear_btn", "max_btn", "stack", "stage", "pick_title", "pick_chip",
+        "pick_desc", "facts", "btn_add", "btn_where", "btn_remove", "btn_set",
+        "opts_box", "opts_lay", "strip_box", "strip_lay", "rows", "list_box",
+        "list_lay", "list_scroll", "search", "picked", "preview_timer",
+        "build_queue", "build_timer", "scroll_rest",
+    })
+
+    def __getattr__(self, name):
+        if name in self._SETTINGS_ATTRS:
+            self._ensure_ui()
+            self._ensure_section("settings")
+            return object.__getattribute__(self, name)
+        if name == "mods_pane":
+            self._ensure_ui()
+            self._ensure_section("mods")
+            return object.__getattribute__(self, name)
+        if name in self._UI_ATTRS:
+            self._ensure_ui()
+            return object.__getattribute__(self, name)
+        raise AttributeError(f"'Catalog' object has no attribute {name!r}")
+
+    _ui_built = False
+
     def __init__(self):
+        self._ui_built = False
+        self._section_built = {}
+        self._mods_loaded = False
         super().__init__()
         # своя тема у каталога не задана — та же, что выбрана для всех виджетов («Тема» внизу каталога)
         self.cfg.setdefault("theme", config.section("app").get("theme", "auto"))
@@ -1533,11 +1562,65 @@ class Catalog(DesktopWidget):
         self.cards = {}
         self.sets = {}  # окна наборов «Фото» и «Гифки» (создаются при первом открытии)
         self.quitting = False
+        self.tray = None
+        self.told_tray = False
 
         # окно как у обычных программ: тень и скругление рисует Windows, поля под свою тень не нужны
         self.setContentsMargins(0, 0, 0, 0)
         # и не прозрачное: прозрачное (слоёное) окно Windows при развороте показывало в прежнем размере
         self.setAttribute(Qt.WA_TranslucentBackground, False)
+        theme = self.cfg.get("theme", "auto")
+        self.dark = self.auto_dark() if theme == "auto" else (theme == "dark")
+
+        # Fast --tray daemon boot: import and spawn ONLY visible widgets; defer Settings Hub UI until opened.
+        for key, _, _ in widgets.REGISTRY:
+            if config.section(key).get("visible"):
+                try:
+                    cls = widgets.get_class(key)
+                    if cls is not None:
+                        self.toggle(cls)
+                except Exception as _err:  # один сломанный виджет (испорченные настройки, нет нужной службы Windows)
+                    applog.error("main.Catalog.__init__", _err)
+                    self.instances.pop(key, None)
+        if any(k.startswith("mod_") and isinstance(v, dict) and v.get("visible")
+               for k, v in config.data.items()):
+            self._ensure_mods()
+            for cls in list(widgets._extra):
+                if config.section(cls.key).get("visible"):
+                    try:
+                        self.toggle(cls)
+                    except Exception as _err:
+                        applog.error("main.Catalog.mods", _err)
+                        self.instances.pop(cls.key, None)
+        activity.copies = self
+        for base, nums in self.copy_list().items():  # свои копии фото и гифок
+            for n in nums:
+                cls = widgets.copy_class(base, n)
+                if config.section(cls.key).get("visible", True):
+                    try:
+                        self.toggle(cls)
+                    except Exception as _err:
+                        applog.error("main.Catalog.copies", _err)
+                        self.instances.pop(cls.key, None)
+        self.shadow_ready.connect(self.on_shadow)
+
+    def _ensure_mods(self):
+        if self._mods_loaded:
+            return
+        self._mods_loaded = True
+        try:
+            import mods
+            for cls in mods.load_widgets():
+                widgets.register_extra(cls)
+        except Exception as _err:
+            applog.error("main.mods", _err)
+
+    def _ensure_ui(self):
+        if self._ui_built:
+            return
+        self._ui_built = True
+        self._ensure_mods()
+        widgets.load_all()
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 18, 20, 22)
         lay.setSpacing(14)
@@ -1562,7 +1645,7 @@ class Catalog(DesktopWidget):
             w.setFixedWidth(int(width) + 12)
         head.addLayout(titles)
         head.addStretch()  # капсула разделов — по центру шапки
-        # одно приложение — три раздела: виджеты, остров, погода (место — общее для виджетов и острова)
+        # одно приложение — разделы: виджеты, остров, погода, темы, моды
         self.section_bar = Segmented([("widgets", tr("Виджеты")), ("island", tr("Остров")), ("weather", tr("Погода")),
                                       ("themes", tr("Темы")), ("mods", tr("Моды"))],
                                      "widgets")
@@ -1574,6 +1657,8 @@ class Catalog(DesktopWidget):
         self.update_btn = PillButton(tr("Установить обновление"), accent=True)
         self.update_btn.setToolTip(tr("Вышла новая версия. Скачается и встанет поверх — виджеты и настройки останутся."))
         self.update_btn.hide()
+        if getattr(self, "updater", None) is not None:
+            self.updater.attach_button(self.update_btn)
         head.addWidget(self.update_btn, alignment=Qt.AlignTop)
         head.addSpacing(8)
         self.title_label, self.sub_label = title, sub
@@ -1601,61 +1686,62 @@ class Catalog(DesktopWidget):
         head.addWidget(close, alignment=Qt.AlignTop)
         lay.addLayout(head)
 
-        # карточки — в прокрутке: виджетов много, окно не должно вылезать за экран
-        content = self.grid = FlowGrid(244, 196, 12, right=6)
-        content.setAttribute(Qt.WA_TranslucentBackground)
-        for cls in widgets.ALL:
-            card = Card(cls, lambda c=cls: self.toggle(c),
-                        (lambda c=cls: self.open_set(c.key)) if cls.key in widgets.COPYABLE else None)
-            card.setFixedSize(244, 196)
-            content.add(card)
-            self.cards[cls.key] = card
-        self.scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
-        self.scroll.setWidget(content)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.scroll.setStyleSheet(SCROLL_STYLE)
-        self.scroll.viewport().setAutoFillBackground(False)
-        self.fit_scroll()
-        # ширина — по окну (её задаёт нижняя панель настроек): карточки раскладываются на всю ширину, см. FlowGrid
-        self.scroll.setMinimumWidth(COLUMNS * 256 - 12 + 6 + 10)
-        # крутят колёсико — превью не трогаем; догоняют, когда прокрутка остановилась
         self.scroll_rest = QTimer(self, singleShot=True, interval=150, timeout=self.refresh_previews)
-        self.scroll.verticalScrollBar().valueChanged.connect(lambda _: self.scroll_rest.start())
         page = QWidget()
         page.setAttribute(Qt.WA_TranslucentBackground)
         page_lay = QVBoxLayout(page)
         page_lay.setContentsMargins(0, 0, 0, 0)
         page_lay.setSpacing(14)
-        sort_row = QHBoxLayout()
-        sort_row.setContentsMargins(4, 0, 0, 0)
-        sort_row.setSpacing(10)
-        sort_label = QLabel(tr("Порядок"), objectName="dim")
-        sort_row.addWidget(sort_label)
-        mode = config.section("app").get("catalog_sort", "default")
-        self.sort_bar = Segmented([("default", tr("Обычный")), ("az", tr("А–Я")), ("on", tr("Включённые"))],
-                                  mode if mode in ("default", "az", "on") else "default")
-        self.sort_bar.setToolTip(tr("Порядок карточек: как задумано, по алфавиту или сначала те, что на рабочем столе"))
-        self.sort_bar.changed.connect(self.set_sort)
-        sort_row.addWidget(self.sort_bar)
-        sort_row.addStretch()
-        refresh_top = PillButton(tr("Обновить виджеты"))
-        refresh_top.setToolTip(tr("Виджеты съехали, пропали или зависли (например, после игры) — вернуть их\n"
-                                  "на свои места, показать и перерисовать стекло. Ничего не сбрасывается."))
-        refresh_top.clicked.connect(self.refresh_widgets)
-        sort_row.addWidget(refresh_top)
-        # прежняя сетка карточек и порядок — скрыты (на них держатся переключатели, счётчики и моды),
-        # на виду — галерея (build_gallery)
-        self.old_holder = QWidget(page)
-        old_lay = QVBoxLayout(self.old_holder)
-        old_lay.addLayout(sort_row)
-        old_lay.addWidget(self.scroll)
-        self.old_holder.hide()
         self.build_gallery(page_lay)
 
+        self.stack = QStackedWidget()
+        self.stack.setAttribute(Qt.WA_TranslucentBackground)
+        self.stack.addWidget(page)
+        self.pages = {"widgets": page}
+        self._section_built["widgets"] = True
+        for name in ("island", "weather", "themes", "mods", "settings"):
+            holder = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+            holder.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            holder.setStyleSheet(SCROLL_STYLE)
+            holder.viewport().setAutoFillBackground(False)
+            self.stack.addWidget(holder)
+            self.pages[name] = holder
+        lay.addWidget(self.stack)
+
+        # превью обновляются раз в 2 с, только пока каталог открыт
+        self.preview_timer = QTimer(self, interval=2000, timeout=self.refresh_previews)
+        self.build_queue = []
+        self.build_timer = QTimer(self, interval=16, timeout=self.build_next)
+        want_dark = self.dark
+        self.dark = None
+        self.set_dark(bool(want_dark))
+
+    def _ensure_section(self, name):
+        self._ensure_ui()
+        if self._section_built.get(name):
+            return
+        self._section_built[name] = True
+        holder = self.pages[name]
+        if name == "island":
+            import page_island
+            sec = page_island.IslandPane(Switch, Segmented)
+        elif name == "weather":
+            import page_weather
+            sec = page_weather.WeatherPane(Switch, Segmented, PillButton)
+        elif name == "themes":
+            import page_themes
+            sec = page_themes.ThemesPane(Segmented, PillButton, Switch)
+        elif name == "mods":
+            sec = self.make_mods_pane()
+        elif name == "settings":
+            sec = self._build_settings_tab()
+        else:
+            return
+        holder.setWidget(sec)
+
+    def _build_settings_tab(self):
         # настройки приложения — своя страница «Настройки» (шестерёнка в шапке), карточками, как в настройках
-        # телефона: раньше это была панель из двух плотных строк под каталогом — тесно и непонятно
-        # карточки собираются как раньше (в две колонки), потом раскладываются по разделу-галерее
-        # (build_settings_pane): группы слева, карточка выбранной группы справа, превью стекла по центру
+        # телефона: группы слева, карточка выбранной группы справа, превью стекла по центру
         settings = QWidget()
         settings.setAttribute(Qt.WA_TranslucentBackground)
         cols = QHBoxLayout(settings)
@@ -1845,59 +1931,7 @@ class Catalog(DesktopWidget):
         groups = [lay_.itemAt(i).widget() for lay_ in (left, right) for i in range(lay_.count())
                   if lay_.itemAt(i).widget() is not None]
         self.settings_page = self.build_settings_pane(groups)
-        self.stack = QStackedWidget()
-        self.stack.setAttribute(Qt.WA_TranslucentBackground)
-        self.stack.addWidget(page)
-        self.pages = {"widgets": page}
-        # разделы в виде галереи (08.12.2026): логика — прежние классы из sections.py, раскладка — page_*.py
-        for name, sec in (("island", page_island.IslandPane(Switch, Segmented)),
-                          ("weather", page_weather.WeatherPane(Switch, Segmented, PillButton)),
-                          ("themes", page_themes.ThemesPane(Segmented, PillButton, Switch)),
-                          ("mods", self.make_mods_pane()),
-                          ("settings", self.settings_page)):
-            holder = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
-            holder.setWidget(sec)
-            holder.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-            holder.setStyleSheet(SCROLL_STYLE)
-            holder.viewport().setAutoFillBackground(False)
-            self.stack.addWidget(holder)
-            self.pages[name] = holder
-        lay.addWidget(self.stack)
-        self.tray = None
-        self.told_tray = False
-
-        for cls in widgets.ALL:
-            if config.section(cls.key).get("visible"):
-                try:
-                    self.toggle(cls)
-                except Exception as _err:  # один сломанный виджет (испорченные настройки, нет нужной службы Windows)
-                    applog.error("main.Catalog.__init__", _err)
-                    self.instances.pop(cls.key, None)
-                    self.cards[cls.key].switch.set_quiet(False)
-            else:
-                self.cards[cls.key].switch.set_quiet(False)
-        activity.copies = self
-        QTimer.singleShot(0, lambda: self.apply_sort(animate=False))
-        for base, nums in self.copy_list().items():  # свои копии фото и гифок
-            for n in nums:
-                cls = widgets.copy_class(base, n)
-                if config.section(cls.key).get("visible", True):
-                    try:
-                        self.toggle(cls)
-                    except Exception as _err:
-                        applog.error("main.Catalog.copies", _err)
-                        self.instances.pop(cls.key, None)
-        self.refresh_counts()
-
-        # превью обновляются раз в секунду, только пока каталог открыт
-        self.preview_timer = QTimer(self, interval=2000, timeout=self.refresh_previews)  # чаще — зря грузит процессор
-        self.shadow_ready.connect(self.on_shadow)
-        # тема задана — оформление на все сотни элементов окна (~240 мс) сейчас, пока окно скрыто,
-        # а не рывком при первом открытии
-        if self.cfg.get("theme") in ("dark", "light"):
-            self.set_dark(self.cfg["theme"] == "dark")
-        self.build_queue = []
-        self.build_timer = QTimer(self, interval=16, timeout=self.build_next)
+        return self.settings_page
 
     shadow_ready = Signal(object, object)
 
@@ -1938,6 +1972,8 @@ class Catalog(DesktopWidget):
 
     def _caption(self, local):
         """Точка шапки, за которую окно тащат (не кнопка, не вкладки): пустое место и заголовок с подписью."""
+        if not self._ui_built:
+            return False
         bottom = self.section_bar.mapTo(self, QPoint(0, self.section_bar.height())).y() + 8
         if local.y() > bottom:
             return False
@@ -2017,8 +2053,10 @@ class Catalog(DesktopWidget):
 
     def show_section(self, name):
         """Раздел окна: «Виджеты» (каталог), «Остров», «Погода»."""
+        self._ensure_ui()
         if name not in self.pages:
             return
+        self._ensure_section(name)
         self.section_bar.set_quiet(name)  # «Настройки» — не вкладка: капля прячется, горит шестерёнка
         self.gear_btn.active = name == "settings"
         self.gear_btn.update()
@@ -2078,7 +2116,7 @@ class Catalog(DesktopWidget):
         anim.start()
 
     def refresh_previews(self):
-        if self._drag is not None:  # тащат окно — превью подождут, иначе секундные рывки
+        if not self._ui_built or self._drag is not None:  # тащат окно — превью подождут, иначе секундные рывки
             return
         if self.scroll_rest.isActive():
             return
@@ -2086,8 +2124,10 @@ class Catalog(DesktopWidget):
         # Готовые — обновить сразу (дёшево); новые — в очередь, по одной между кадрами (иначе зависание на секунды)
         self.build_queue = []
         self.refresh_counts()
-        boxes = list(self.cards.values()) + [getattr(self, n) for n in ("stage", "settings_stage") if hasattr(self, n)]
-        if getattr(getattr(self, "mods_pane", None), "live", None) is not None:
+        boxes = [self.stage]
+        if self._section_built.get("settings"):
+            boxes.append(self.settings_stage)
+        if self._section_built.get("mods") and getattr(getattr(self, "mods_pane", None), "live", None) is not None:
             boxes.append(self.mods_pane.live)
         for card in boxes:
             if card.visibleRegion().isEmpty():
@@ -2110,6 +2150,7 @@ class Catalog(DesktopWidget):
             self.build_timer.stop()
 
     def showEvent(self, event):
+        self._ensure_ui()
         super().showEvent(event)
         # окно без рамки, но сворачивается как обычное: кнопкой, кликом по значку на панели задач, Win+D
         self.native_frame()
@@ -2122,14 +2163,13 @@ class Catalog(DesktopWidget):
     def release(self):
         """Окно убрали с глаз: отпустить превью и своё стекло (окно большое — снимок под ним,
         стекло и картинка рамки вместе с чёткостью экрана — это десятки МБ). При показе всё соберётся заново."""
-        self.preview_timer.stop()
-        for card in self.cards.values():
-            card.preview.release()
-        for n in ("stage", "settings_stage"):
-            if hasattr(self, n):
-                getattr(self, n).preview.release()
-        if getattr(getattr(self, "mods_pane", None), "live", None) is not None:
-            self.mods_pane.live.preview.release()
+        if self._ui_built:
+            self.preview_timer.stop()
+            self.stage.preview.release()
+            if self._section_built.get("settings"):
+                self.settings_stage.preview.release()
+            if self._section_built.get("mods") and getattr(getattr(self, "mods_pane", None), "live", None) is not None:
+                self.mods_pane.live.preview.release()
         self.glass_img = self.last_src = self._chrome_pix = None
         self._chrome_key = None
         # стекло отпустили — значит и пометку «уже нарисовано» снять: иначе при следующем показе окно считало,
@@ -2143,10 +2183,9 @@ class Catalog(DesktopWidget):
 
     def changeEvent(self, event):
         # свёрнуто — превью не обновляем
-        if event.type() == QEvent.WindowStateChange:
-            if hasattr(self, "max_btn"):  # значок: развернуть / вернуть как было
-                self.max_btn.update()
-                self.max_btn.setToolTip(tr("Свернуть в окно") if self.isMaximized() else tr("Развернуть"))
+        if event.type() == QEvent.WindowStateChange and self._ui_built:
+            self.max_btn.update()
+            self.max_btn.setToolTip(tr("Свернуть в окно") if self.isMaximized() else tr("Развернуть"))
             if self.isMinimized():
                 self.release()
             elif self.isVisible():
@@ -2221,14 +2260,16 @@ class Catalog(DesktopWidget):
             return True
 
     def open(self):
-        if not getattr(self, "_sized", False):  # размер — как растянули в прошлый раз, впервые — по карточкам
+        self._ensure_ui()
+        if not getattr(self, "_sized", False):  # размер — как растянули в прошлый раз, впервые — по экрану
             self._sized = True
             g = self.screen().availableGeometry()
             if all(type(self.cfg.get(k)) is int and self.cfg[k] > 0 for k in ("w", "h")):
                 self.resize(min(self.cfg["w"], g.width()), min(self.cfg["h"], g.height()))
             else:
                 self.adjustSize()
-                self.resize(self.width(), min(g.height() - 40, self.height() + self.scroll_want - self.scroll.height()))
+                self.resize(min(g.width() - 40, max(self.width(), 1140)),
+                            min(g.height() - 40, max(self.height(), 780)))
         if "x" not in self.cfg or not self.seen_on_screen(self.frameGeometry()):
             self.move(self.screen().availableGeometry().center() - self.rect().center())
         if not self.isVisible():
@@ -2254,7 +2295,7 @@ class Catalog(DesktopWidget):
 
     def theme_changed(self):
         self.update()  # переключатели и ✕ берут тему у окна
-        if hasattr(self, "cards") and self.isVisible():
+        if self._ui_built and self.isVisible():
             self.refresh_previews()  # превью — в тон окну
 
     def refresh_widgets(self):
@@ -2308,21 +2349,16 @@ class Catalog(DesktopWidget):
                                   "Выйти совсем — кнопка «Выйти из программы»."), make_icon(), 4000)
 
     def fit_scroll(self):
-        """Высота прокрутки каталога — по числу рядов карточек (меняется, когда мод добавил или убрал карточку)."""
-        rows = (len(widgets.ALL) + COLUMNS - 1) // COLUMNS
-        avail = (self.screen() or QApplication.primaryScreen()).availableGeometry().height()
-        # окно тянется за край (как у обычных программ) — прокрутка растёт вместе с ним; эта высота — только
-        # для первого открытия (open)
-        self.scroll.setMinimumHeight(196)
-        self.scroll_want = min(rows * 208 - 12, avail - 320)
+        pass
 
     def mod_changed(self, mid):
         """Мод поставили, обновили, включили, выключили или удалили — каталог меняется сразу, без перезапуска.
         Виджет мода, который был на рабочем столе, после обновления или повторного включения встаёт обратно.
         -> текст ошибки или None."""
         import mods
+        self._ensure_mods()
         key = f"mod_{mid}"
-        old = next((c for c in widgets.ALL if c.key == key), None)
+        old = widgets.get_class(key)
         inst = mods.builtin().get(mid) or mods.installed().get(mid)  # встроенный (Блокбаст) или поставленный
         want = inst is not None and mods.is_enabled(mid)
         if old is not None and want and old.mod_info.get("version") == inst["version"] \
@@ -2333,32 +2369,19 @@ class Catalog(DesktopWidget):
             if w is not None:
                 w.mod_unload = True  # закрываем сами: «visible» остаётся — включат снова, виджет вернётся
                 w.close()
-            card = self.cards.pop(key, None)
-            if card is not None:
-                card.preview.release()
-                self.grid.remove(card)
-                card.deleteLater()
-            widgets.ALL.remove(old)
+            widgets.unregister_extra(key)
             mods.loaded.pop(mid, None)
         if want:
             cls = mods.load_one(mid, inst)
             if cls is None:
-                self.fit_scroll()
                 return mods.errors.get(mid) or "не загрузился"
-            widgets.ALL.append(cls)
-            card = Card(cls, lambda c=cls: self.toggle(c))
-            card.setFixedSize(244, 196)
-            card.switch.set_quiet(False)
-            self.grid.add(card)
-            self.cards[key] = card
+            widgets.register_extra(cls)
             if config.section(key).get("visible"):
                 try:
                     self.toggle(cls)
                 except Exception as err:
                     applog.error("main.mod_changed", err)
                     self.instances.pop(key, None)
-                    card.switch.set_quiet(False)
-        self.fit_scroll()
         self.apply_sort(animate=False)
         self.refresh_counts()
         return None
@@ -2383,6 +2406,8 @@ class Catalog(DesktopWidget):
         self.set_rate()
 
     def sync_startup_switches(self):
+        if not self._section_built.get("settings"):
+            return
         w_on, i_on = startup_state()
         has_island = bool(sections.island_dir())
         self.autostart_widgets.set_quiet(w_on)
@@ -2414,7 +2439,9 @@ class Catalog(DesktopWidget):
     def set_theme_all(self, name):
         """Тема сразу у всех виджетов (и у выключенных — когда включишь, будет такая же)."""
         config.section("app")["theme"] = name
-        for cls in widgets.ALL:
+        for key, _, _ in widgets.REGISTRY:
+            config.section(key)["theme"] = name
+        for cls in widgets._extra:
             config.section(cls.key)["theme"] = name
         for base, nums in self.copy_list().items():
             for n in nums:
@@ -2425,7 +2452,8 @@ class Catalog(DesktopWidget):
             w.last_src = None
             w.flat_key = None
             w.rebuild()
-        self.refresh_previews()
+        if self._ui_built:
+            self.refresh_previews()
 
     def set_acrylic(self, on):
         config.section("app")["acrylic"] = on
@@ -2485,33 +2513,15 @@ class Catalog(DesktopWidget):
         config.section("app")["catalog_sort"] = mode
         config.save()
         self.apply_sort()
-        self.scroll.verticalScrollBar().setValue(0)  # к началу — видно, как легло
 
     def apply_sort(self, animate=True):
-        """Порядок карточек: «Обычный» — как в widgets.ALL, «А–Я» — по названию (на языке программы),
-        «Включённые» — сначала те, что на рабочем столе (у фото и гифок — хоть один из набора), дальше по алфавиту."""
-        mode = config.section("app").get("catalog_sort", "default")
-        order = list(widgets.ALL)
-
-        def name(c):
-            return c.title.casefold().replace("ё", "е")
-
-        def on(c):
-            keys = self.set_keys(c.key) if c.key in widgets.COPYABLE else [c.key]
-            return any(k in self.instances for k in keys)
-        if mode == "az":
-            order.sort(key=name)
-        elif mode == "on":
-            order.sort(key=lambda c: (not on(c), name(c)))
-        cards = [self.cards[c.key] for c in order if c.key in self.cards]
-        if cards != self.grid.items:
-            self.grid.reorder(cards, animate=animate and self.isVisible())
-        self.refresh_previews()
+        if self._ui_built:
+            self.refresh_previews()
 
     def switches(self, key):
-        """Переключатели виджета: карточка в каталоге и плитка в окне набора (у копий — только она)."""
-        out = [self.cards[key].switch] if key in self.cards else []
-        base = key.rsplit("_", 1)[0] if key not in widgets.COPYABLE else key
+        """Переключатели виджета: плитка в окне набора (у копий — только она)."""
+        out = []
+        base = key.rsplit("_", 1)[0] if key not in widgets.COPYABLE_KEYS else key
         sw = self.sets.get(base)
         if sw is not None and key in sw.cards:
             out.append(sw.cards[key].switch)
@@ -2537,12 +2547,15 @@ class Catalog(DesktopWidget):
     # ---------- раскладки и режим дзен (скрыть / вернуть все виджеты) ----------
 
     def widget_class(self, key):
-        for cls in widgets.ALL:
-            if cls.key == key:
-                return cls
+        cls = widgets.get_class(key)
+        if cls is not None:
+            return cls
+        if key.startswith("mod_"):
+            self._ensure_mods()
+            return widgets.get_class(key)
         if "_" in key:
             base, tail = key.rsplit("_", 1)
-            if base in widgets.COPYABLE and tail.isdigit() and int(tail) > 1:
+            if base in widgets.COPYABLE_KEYS and tail.isdigit() and int(tail) > 1:
                 copies = self.copy_list()
                 if int(tail) not in copies.get(base, []):
                     copies.setdefault(base, []).append(int(tail))
@@ -2715,7 +2728,7 @@ class Catalog(DesktopWidget):
         raw = config.section("app").get("copies")
         raw = raw if isinstance(raw, dict) else {}
         return {b: [n for n in v if isinstance(n, int) and n > 1] for b, v in raw.items()
-                if b in widgets.COPYABLE and isinstance(v, list)}
+                if b in widgets.COPYABLE_KEYS and isinstance(v, list)}
 
     def add_copy(self, base, near=None):
         """Ещё один виджет «Фото» / «Гифка»: свой ключ (photo_2…) и свои настройки, ставится рядом с исходным."""
@@ -2762,29 +2775,23 @@ class Catalog(DesktopWidget):
 
     def refresh_counts(self):
         """Карточки фото и гифок: что в каждом виджете и сколько таких виджетов включено."""
-        if not getattr(self, "cards", None):
-            return
-        for base, cls in widgets.COPYABLE.items():
-            keys = self.set_keys(base)
-            on = sum(1 for k in keys if k in self.instances)
-            texts = {k: cls.summary(config.section(k)) for k in keys}
-            card = self.cards.get(base)
-            if card is not None:
-                if len(keys) > 1:
-                    card.text.set_text(tr("В наборе {} · включено {}").format(len(keys), on))
-                else:
-                    card.text.set_text(texts[base])
-                if card.set_btn is not None and getattr(card.set_btn, "badge", 0) != len(keys):
-                    card.set_btn.badge = len(keys)
-                    card.set_btn.update()
-            if base in self.sets:
-                self.sets[base].set_counts(texts, on, len(keys))
-        self.gallery_sync()
+        if self.sets:
+            for base, sw in list(self.sets.items()):
+                cls = widgets.get_class(base)
+                if cls is None:
+                    continue
+                keys = self.set_keys(base)
+                on = sum(1 for k in keys if k in self.instances)
+                texts = {k: cls.summary(config.section(k)) for k in keys}
+                sw.set_counts(texts, on, len(keys))
+        if self._ui_built:
+            self.gallery_sync()
 
     # ---------- галерея (раздел «Виджеты») ----------
 
     def build_gallery(self, page_lay):
         """Список слева, сцена по центру, настройки справа, полоса «на рабочем столе» внизу."""
+        import pagekit
         self.rows = {}
         self._gal_keys = None
         self._gal_state = None
@@ -2903,6 +2910,7 @@ class Catalog(DesktopWidget):
 
     def make_mods_pane(self):
         """«Моды»: у модов-виджетов на сцене — настоящее превью (StageBox), как в разделе «Виджеты»."""
+        import page_mods
         pane = self.mods_pane = page_mods.ModsPane(Switch, PillButton, self.mod_changed, Segmented)
         pane.live_factory = StageBox
         pane.on_live = lambda: QTimer.singleShot(0, self.refresh_previews)
@@ -2913,6 +2921,7 @@ class Catalog(DesktopWidget):
     def build_settings_pane(self, groups):
         """«Настройки» в духе галереи: слева группы, по центру — виджет со стеклом по текущим настройкам
         (меняешь ползунки — меняется он), справа — карточка выбранной группы (те же переключатели, что были)."""
+        import pagekit
         pane = pagekit.ThreePane(options_width=400)
         # на сцене — «Вода»: превью — снимок, и часы на нём стояли бы на времени снимка
         sample = next((c for c in widgets.ALL if c.key == "water"), widgets.ALL[0])
@@ -2964,16 +2973,17 @@ class Catalog(DesktopWidget):
         return pane
 
     def scroll_to_pick(self):
-        row = self.rows.get(self.picked.key) if hasattr(self, "rows") else None
+        row = self.rows.get(self.picked.key) if self._ui_built else None
         if row is not None:  # выбранный в списке — на виду
             self.list_scroll.ensureWidgetVisible(row, 0, 60)
 
     def is_on(self, cls):
-        keys = self.set_keys(cls.key) if cls.key in widgets.COPYABLE else [cls.key]
+        keys = self.set_keys(cls.key) if cls.key in widgets.COPYABLE_KEYS else [cls.key]
         return any(k in self.instances for k in keys)
 
     def pick(self, cls):
         """Выбрать виджет в списке: сцена, кнопки и настройки — его."""
+        self._ensure_ui()
         self.picked = cls
         config.section("app")["catalog_pick"] = cls.key
         self.stage.preview.set_cls(cls)
@@ -2986,7 +2996,7 @@ class Catalog(DesktopWidget):
     def gallery_sync(self):
         """Список, кнопки, полоса и настройки — по тому, что сейчас включено. Зовётся часто (refresh_counts):
         перестраивает только то, что поменялось."""
-        if not hasattr(self, "list_lay"):
+        if not self._ui_built:
             return
         if self.picked not in widgets.ALL:  # мод выключили — выбрать первый
             self.picked = widgets.ALL[0]
@@ -3055,6 +3065,7 @@ class Catalog(DesktopWidget):
 
     def fill_facts(self, cls, inst):
         """Плитки под сценой: размер в клетках сетки, группа, копии или автор мода, сколько уже на столе."""
+        self._ensure_ui()
         # SHAPES also holds row counts, font options and None. Prefer measured sizes.
         preview = self.stage.preview
         wh = getattr(preview, "card_wh", None) if preview.cls is cls else None
@@ -3109,6 +3120,7 @@ class Catalog(DesktopWidget):
 
     def fill_options(self, cls, inst):
         """Настройки выбранного виджета — то, что было в меню по правому клику, но прямо в каталоге."""
+        self._ensure_ui()
         while self.opts_lay.count():
             item = self.opts_lay.takeAt(0)
             if item.widget():
@@ -3268,6 +3280,8 @@ class Catalog(DesktopWidget):
 
     def show_where(self):
         """Где этот виджет: мигнуть им три раза (прозрачностью окна) — видно, даже если рядом много других."""
+        if not self._ui_built:
+            return
         w = self.instances.get(self.picked.key)
         if w is None or not w.isVisible():
             return
@@ -3794,11 +3808,6 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     app.setFont(QFont("Segoe UI", 10))
     core.accent_palette()  # ползунки — цветом темы
-    try:
-        import mods  # включённые моды — в каталог рядом со своими виджетами
-        widgets.ALL.extend(mods.load_widgets())
-    except Exception as _err:
-        applog.error("main.mods", _err)
     catalog = Catalog()
     if autostart_enabled():
         set_autostart(True)  # обновить запись автозапуска до текущей (с --tray)
@@ -3895,7 +3904,7 @@ def main():
         for delay in (15000, 60000):
             QTimer.singleShot(delay, lambda: (tray.hide(), tray.show()))
     # проверка обновлений: без неё (0.4.2–0.4.3) установленные копии не узнавали о новых версиях
-    catalog.updater = updater.Updater(tray, menu, sep, catalog.quit, catalog.update_btn)
+    catalog.updater = updater.Updater(tray, menu, sep, catalog.quit, None)
 
     def on_game(playing):
         tray.setToolTip("Liquid Desktop Scoob — " + tr("игровой режим: всё на паузе")
@@ -3914,6 +3923,8 @@ def main():
         catalog.open()
     if "--section" in sys.argv[:-1]:  # остров открывает свои настройки, а виджеты ещё не были запущены
         catalog.show_section(sys.argv[sys.argv.index("--section") + 1])
+    gc.collect()
+    gc.freeze()
     sys.exit(app.exec())
 
 

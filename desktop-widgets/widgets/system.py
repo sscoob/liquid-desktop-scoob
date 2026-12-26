@@ -33,7 +33,7 @@ class SystemWidget(DesktopWidget):
                       if p.fstype and "cdrom" not in p.opts]
         self.rows = {name: (0.0, "") for name in [tr("ЦП"), tr("Память")] + [d.rstrip("\\") for d in self.disks]}
         self._shown = {name: 0.0 for name in self.rows}
-        self._anim = QTimer(self, interval=24, timeout=self._step_anim)
+        self._anim = QTimer(self, interval=33, timeout=self._step_anim)
         self.disks_read = 0.0
         psutil.cpu_percent()  # первый вызов всегда 0 — «прогреваем»
         self.timer = QTimer(self, interval=2000, timeout=self.update_stats)
@@ -87,9 +87,12 @@ class SystemWidget(DesktopWidget):
         if getattr(self, "preview", False) or not self.isVisible():
             for k, (pct, _) in self.rows.items():
                 self._shown[k] = pct
-        elif any(abs(self._shown.get(k, 0.0) - pct) > 0.3 for k, (pct, _) in self.rows.items()):
+        elif any(abs(self._shown.get(k, 0.0) - pct) > 1.2 for k, (pct, _) in self.rows.items()):
             if not self._anim.isActive():
                 self._anim.start()
+        else:
+            for k, (pct, _) in self.rows.items():
+                self._shown[k] = pct
         self.update()
 
     def _step_anim(self):
@@ -100,8 +103,8 @@ class SystemWidget(DesktopWidget):
         for k, (pct, _) in self.rows.items():
             cur = self._shown.get(k, 0.0)
             diff = pct - cur
-            if abs(diff) > 0.25:
-                self._shown[k] = cur + diff * 0.28
+            if abs(diff) > 0.4:
+                self._shown[k] = cur + diff * 0.38
                 moved = True
             else:
                 self._shown[k] = pct

@@ -36,7 +36,7 @@ warnings.filterwarnings("ignore", message="COMError attempting to get property")
 import winreg  # noqa: E402
 
 from PySide6.QtCore import QPointF, QRectF, Qt  # noqa: E402
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap  # noqa: E402
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap, QPixmapCache  # noqa: E402
 from PySide6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon  # noqa: E402
 
@@ -198,6 +198,7 @@ def main():
     setup_log()  # после проверки: команды вроде --cmd snap — не запуск острова, в лог их не пишем
     import applog
     applog.log_screens(app)
+    QPixmapCache.setCacheLimit(8192)
     sys.path.insert(0, ROOT)
     from bridge import settings
     from island import Island

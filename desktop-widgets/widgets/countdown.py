@@ -80,19 +80,21 @@ class CountdownWidget(DesktopWidget):
 
     def paintEvent(self, event):
         super().paintEvent(event)  # стекло
-        p = QPainter(self)
-        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+        name, target, start = self.event_info()
+        new_year = not self.cfg.get("date")
+        now = datetime.now()
+        left = (target - now.date()).days
+        hours = max(0, int((datetime.combine(target, datetime.min.time()) - now).total_seconds() // 3600))
+        key = (self.shape(), name, target.isoformat(), start.isoformat(), new_year, left, hours)
+        self.paint_layer(key, lambda p: self._draw_countdown(p, name, target, start, new_year, now, left, hours))
+
+    def _draw_countdown(self, p, name, target, start, new_year, now, left, hours):
         r = QRectF(self.card())
         dark = bool(self.dark)
         fg = QColor("#ededf0") if dark else QColor("#151517")
         dim = QColor(fg)
         dim.setAlpha(140)
-        name, target, start = self.event_info()
-        new_year = not self.cfg.get("date")
         c1, c2, accent = (PINE, PINE2, GOLD) if new_year else (CORAL, CORAL2, CORAL)
-        now = datetime.now()
-        left = (target - now.date()).days
-        hours = max(0, int((datetime.combine(target, datetime.min.time()) - now).total_seconds() // 3600))
 
         # плитка слева: крупное число дней с объёмным стеклом и бликом
         tile = QRectF(r.left() + 14, r.top() + 14, r.height() - 28, r.height() - 28)

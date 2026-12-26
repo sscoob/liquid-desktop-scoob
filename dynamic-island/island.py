@@ -642,9 +642,9 @@ class Island(QWidget):
             return
         if frame is not None and self.isVisible():
             img, lum = frame
-            # под островом то же самое — снимаем всё реже (до раза в 3 с); поменялось — снова часто
+            # под островом то же самое — снимаем всё реже (до раза в 8 с: хуки окон всё равно будят мгновенно)
             same = self.bg is not None and img == self.bg
-            self.bg_timer.setInterval(min(3000, self.bg_timer.interval() + 500) if same else 700)
+            self.bg_timer.setInterval(min(8000, self.bg_timer.interval() + 1000) if same else 900)
             if same:
                 return
             self.bg = img
@@ -1043,6 +1043,13 @@ class Island(QWidget):
         if not self.enabled() or self.full_screen():
             items = []
         self.items = [(k, s) for _, k, s in sorted(items)]
+        # Adaptive poll interval: 500ms when completely settled & static, 250ms whenever active/hovered.
+        active = bool(self.hover or self.toast or self.peek_until > time.monotonic() or call
+                      or (m and m.get("playing")) or ts == "run" or fs in ("work", "break")
+                      or cs or ny or self.vsync.running)
+        want_poll = 250 if active else 500
+        if self.poller.interval() != want_poll:
+            self.poller.setInterval(want_poll)
         self.retarget()
 
     def state_of(self, kind):
@@ -1176,12 +1183,31 @@ class Island(QWidget):
                 self.old_view, self.fade = None, 0.0
             self.view = view
         if first is not None or self.isVisible():
-            if any(s.x != s.target for s in self.springs()) or self.fade < 1:
+            moving_now = any(s.x != s.target for s in self.springs()) or self.fade < 1
+            if moving_now:
                 self.go_vsync()  # пошло движение — сразу кадр в кадр с монитором
-            elif not self.anim.isActive() and not self.vsync.running:
-                self.last_step = time.monotonic()
-                self.anim.start()
-            self.repaint_area()
+                self._paint_sig = None
+                self.repaint_area()
+            else:
+                kind = self.view[0] if self.view else None
+                need_anim = bool(
+                    self.ripples or self.swap is not None or self.peek_until or self.mini_until
+                    or self.calling() or self.comet.moving()
+                    or (kind == "music" and self.music and self.music.get("playing"))
+                    or (kind == "clock" and self.view[1])
+                    or kind in ("timer", "focus", "newyear", "call", "agent")
+                    or self.primary()[1] in ("call", "agent") or self.third == "agent"
+                )
+                if need_anim and not self.anim.isActive() and not self.vsync.running:
+                    self.last_step = time.monotonic()
+                    self.anim.start()
+                # Only repaint when visible content actually changed (avoid 4x/sec idle repaints on static clock!)
+                t_key = int(time.time() // 60) if (self.view == ("clock", False) and not need_anim) else int(time.time() * 4)
+                sig = (self.view, tuple(self.items), self.want_bubble, self.want_bubble2, self.want_wpill,
+                       id(self.wx), id(self.hs_summary), id(self.toast), self.hover, t_key)
+                if sig != getattr(self, "_paint_sig", None):
+                    self._paint_sig = sig
+                    self.repaint_area()
 
     def springs(self):
         return self.w, self.h, self.bubble, self.bubble2, self.bub_w, self.bub2_w, self.wbub, self.alpha, self.glow
@@ -1330,7 +1356,7 @@ class Island(QWidget):
             self.go_vsync()
             self.repaint_area()
             return
-        self.vsync.stop()  # встало на место — дальше редкий таймер
+        self.vsync.stop()  # встало на место — дальше редкий таймер (или стоп на статике)
         if self.calling() or (playing and self.view[1]) or (kind == "newyear" and self.view[1]) \
                 or self.comet.moving():
             interval = 33  # салют и отсчёт крупно — плавно
@@ -1340,8 +1366,14 @@ class Island(QWidget):
             interval = min(250, ag.speed(self.agent[0], self.state_of("agent")))
         elif kind == "call" or self.primary()[1] == "call":
             interval = 50  # полоски голоса
-        else:
+        elif kind == "clock" and self.view[1]:
+            interval = 500  # expanded clock with live seconds
+        elif kind in ("timer", "focus", "newyear") or self.peek_until or self.mini_until:
             interval = 250
+        else:
+            # Static collapsed clock, weather, hoversage, line, or paused media — zero idle timer wakeups!
+            self.anim.stop()
+            return
         if self.anim.interval() != interval:
             self.anim.setInterval(interval)
         if not self.anim.isActive():
@@ -1635,10 +1667,20 @@ class Island(QWidget):
     def update_pass_through(self):
         if not self.isVisible():
             return
+        has_glow = skins.glow_colors() is not None
+        if not has_glow and not self.pass_through:
+            if self.pass_timer.interval() != 500:
+                self.pass_timer.setInterval(500)
+            return
+        cur = QCursor.pos()
+        near_top = cur.y() <= self.y() + WIN_H + 80
+        want_int = 40 if near_top else 200
+        if self.pass_timer.interval() != want_int:
+            self.pass_timer.setInterval(want_int)
         want = False
-        if (skins.glow_colors() is not None and self.drag is None and not QApplication.mouseButtons()
+        if (has_glow and self.drag is None and not QApplication.mouseButtons()
                 and QApplication.activePopupWidget() is None):
-            want = not self.over_island(QPointF(self.mapFromGlobal(QCursor.pos())))
+            want = not near_top or not self.over_island(QPointF(self.mapFromGlobal(cur)))
         if want == self.pass_through:
             return
         self.pass_through = want

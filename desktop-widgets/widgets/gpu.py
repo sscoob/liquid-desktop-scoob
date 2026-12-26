@@ -15,7 +15,7 @@ import threading
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QConicalGradient, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen
 
-from core import DesktopWidget, activity, grid, open_uri
+from core import POOL, DesktopWidget, activity, config, grid, open_uri
 from widgets import kit
 
 GREEN, AMBER, RED, NVIDIA = QColor("#4ade80"), QColor("#ffb547"), QColor("#ff5a5f"), QColor("#76b900")
@@ -167,7 +167,18 @@ class Nvapi:
         mem, total = self._memory()
         pct = self._power_pct()
         if pct is not None and self.tdp is None:
-            self.tdp = power_limit() or 0
+            cache = config.section("gpu").get("tdp_cache")
+            cached = cache.get(self.name) if isinstance(cache, dict) else None
+            if isinstance(cached, (int, float)) and cached > 0:
+                self.tdp = float(cached)
+            else:
+                self.tdp = power_limit() or 0
+                if self.tdp > 0:
+                    if not isinstance(cache, dict):
+                        cache = {}
+                        config.section("gpu")["tdp_cache"] = cache
+                    cache[self.name] = self.tdp
+                    config.save()
         return {"name": self.name, "load": load, "temp": self._temp(), "mem": mem, "mem_total": total,
                 "power": pct * self.tdp / 100 if pct is not None and self.tdp else None,
                 "power_pct": pct, "fan": None, "fan_rpm": self._fan_rpm()}
@@ -267,7 +278,7 @@ class GpuWidget(DesktopWidget):
         self.fetching = False  # не busy: так у DesktopWidget зовётся «стекло считается»
         self._history = deque(maxlen=24)
         self._disp = None
-        self._anim = QTimer(self, interval=24, timeout=self._step_anim)
+        self._anim = QTimer(self, interval=33, timeout=self._step_anim)
         self.loaded.connect(self.on_data)
         self.timer = QTimer(self, interval=2000, timeout=self.refresh)
         self.timer.start()
@@ -276,7 +287,7 @@ class GpuWidget(DesktopWidget):
     def refresh(self):
         if not self.fetching and not activity.paused(self):  # в игре не дёргаем драйвер: виджета всё равно не видно
             self.fetching = True
-            threading.Thread(target=self._fetch, daemon=True).start()
+            POOL.submit(self._fetch)
 
     def _fetch(self):
         data = query()
@@ -293,9 +304,11 @@ class GpuWidget(DesktopWidget):
             target = (load, float(data.get("temp") or 0.0), float(data.get("mem") or 0.0))
             if self._disp is None or getattr(self, "preview", False):
                 self._disp = list(target)
-            elif any(abs(a - b) > 0.25 for a, b in zip(self._disp, target)):
+            elif any(abs(a - b) > 1.0 for a, b in zip(self._disp, target)):
                 if not self._anim.isActive():
                     self._anim.start()
+            else:
+                self._disp = list(target)
         if data != self.data:
             self.data = data
             self.update()
@@ -309,8 +322,8 @@ class GpuWidget(DesktopWidget):
         moved = False
         for i, t in enumerate(target):
             diff = t - self._disp[i]
-            if abs(diff) > 0.2:
-                self._disp[i] += diff * 0.26
+            if abs(diff) > 0.4:
+                self._disp[i] += diff * 0.38
                 moved = True
             else:
                 self._disp[i] = t
@@ -327,8 +340,19 @@ class GpuWidget(DesktopWidget):
 
     def paintEvent(self, event):
         super().paintEvent(event)  # стекло
-        p = QPainter(self)
-        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+        d = self.data or {}
+        if not d or "error" in d:
+            key = ("err", self.shape(), d.get("error"))
+        else:
+            disp = self._disp if (self._disp is not None and not getattr(self, "preview", False)) else (
+                float(d["load"] or 0.0), float(d["temp"] or 0.0), float(d["mem"] or 0.0)
+            )
+            key = (self.shape(), round(disp[0] * 2), round(disp[1] * 2), round(disp[2]),
+                   d.get("power"), d.get("power_pct"), d.get("fan"), d.get("fan_rpm"),
+                   d.get("name"), tuple(round(v) for v in self._history))
+        self.paint_layer(key, self._draw_gpu)
+
+    def _draw_gpu(self, p):
         r = QRectF(self.card())
         dark = bool(self.dark)
         fg, dim, track = kit.ink(self)

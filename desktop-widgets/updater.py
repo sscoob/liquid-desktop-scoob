@@ -72,6 +72,19 @@ class Updater(QObject):
             self.timer = QTimer(self, interval=EVERY, timeout=self.check)
             self.timer.start()
 
+    def attach_button(self, button):
+        """Attach the Settings Hub header update button once the UI is lazily built."""
+        if button is None or button is self.button:
+            return
+        self.button = button
+        button.clicked.connect(self.install)
+        if self.url:
+            self.set_text(self.label())
+            button.setEnabled(not self.busy)
+            button.show()
+        else:
+            button.hide()
+
     def check(self):
         if self.busy:
             return

@@ -1,5 +1,6 @@
 """Hoversage: 1:1 native Hoversage desktop widget, live-synced with Hoversage data, config, and version."""
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 import json
 import math
 import os
@@ -415,6 +416,7 @@ def build_view_model(raw_snaps, hs_cfg, daily_data, period="today", show_remaini
     }
 
 
+@lru_cache(maxsize=64)
 def _font(size, family="Segoe UI", bold=False):
     f = QFont(family)
     f.setPixelSize(size)
@@ -423,13 +425,28 @@ def _font(size, family="Segoe UI", bold=False):
     return f
 
 
+@lru_cache(maxsize=64)
+def _fm(size, family="Segoe UI", bold=False):
+    return QFontMetricsF(_font(size, family, bold))
+
+
+@lru_cache(maxsize=512)
+def _advance(text, size, family="Segoe UI", bold=False):
+    return _fm(size, family, bold).horizontalAdvance(text)
+
+
+@lru_cache(maxsize=512)
+def _elide(text, size, family, bold, width_px):
+    return _fm(size, family, bold).elidedText(text, Qt.ElideRight, width_px)
+
+
 def _draw_text(p, rect, text, color, size=12, family="Segoe UI", bold=False,
                align=Qt.AlignLeft | Qt.AlignVCenter, elide=False):
     f = _font(size, family, bold)
     p.setFont(f)
     p.setPen(color)
     if elide:
-        text = QFontMetricsF(f).elidedText(text, Qt.ElideRight, rect.width())
+        text = _elide(text, size, family, bold, int(rect.width()))
     p.drawText(rect, align, text)
 
 
@@ -650,7 +667,10 @@ class HoversageWidget(DesktopWidget):
         changed = self._load_files(force=False)
         self._check_binary_version()
         if not changed and self._view.get("updated_at") is not None:
-            self.update()
+            ago = format_synced_ago(self._view.get("updated_at"), datetime.now(timezone.utc))
+            if ago != getattr(self, "_last_ago", None):
+                self._last_ago = ago
+                self.update()
 
     def trigger_cli_refresh(self):
         if self._refreshing:
@@ -962,8 +982,7 @@ class HoversageWidget(DesktopWidget):
         # Emerald "14 live" pill (no dot inside, matching original Hoversage)
         live = int(view.get("live_count") or 0)
         live_lbl = f"{live} live" if live > 0 else "offline"
-        f_live = _font(11, "Segoe UI Semibold")
-        lw = QFontMetricsF(f_live).horizontalAdvance(live_lbl) + 18.0
+        lw = _advance(live_lbl, 11, "Segoe UI Semibold") + 18.0
         live_rect = QRectF(x + 118.0, cy_hdr - 10.5, lw, 21.0)
         p.setPen(Qt.NoPen)
         p.setBrush(pal["accent_bg"] if live > 0 else pal["pill_bg"])
@@ -1087,7 +1106,7 @@ class HoversageWidget(DesktopWidget):
                 _draw_text(p, QRectF(sx, srect.top() + 24.0, 130, 24), tot_str, pal["text"], 17, "Segoe UI", bold=True)
                 tools_n = view.get("tools_count") or 0
                 if tools_n:
-                    tw = QFontMetricsF(_font(17, "Segoe UI", bold=True)).horizontalAdvance(tot_str)
+                    tw = _advance(tot_str, 17, "Segoe UI", True)
                     _draw_text(p, QRectF(sx + tw + 6, srect.top() + 28, sw - seg_w - tw - 10, 18),
                                f"· {tools_n} tools", pal["muted"], 11, elide=True)
 
@@ -1154,9 +1173,18 @@ class HoversageWidget(DesktopWidget):
                     if viewport.intersects(hdr_rect):
                         self._hit_cards.append((prov["key"], viewport.intersected(hdr_rect)))
 
-                    # Chevron
-                    chev = "›" if prov["collapsed"] else "⌄"
-                    _draw_text(p, QRectF(px0 - 4.0, py, 12, 20), chev, pal["muted"], 12, align=Qt.AlignCenter)
+                    # Crisp vector chevron (avoids U+2304 missing-glyph DirectWrite fallback opening 678 Windows fonts)
+                    p.save()
+                    p.setPen(QPen(pal["muted"], 1.45, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                    p.setBrush(Qt.NoBrush)
+                    cx, cy_c = px0 + 2.0, py + 10.0
+                    if prov["collapsed"]:
+                        p.drawLine(QPointF(cx - 1.8, cy_c - 3.2), QPointF(cx + 1.8, cy_c))
+                        p.drawLine(QPointF(cx + 1.8, cy_c), QPointF(cx - 1.8, cy_c + 3.2))
+                    else:
+                        p.drawLine(QPointF(cx - 3.2, cy_c - 1.6), QPointF(cx, cy_c + 2.0))
+                        p.drawLine(QPointF(cx, cy_c + 2.0), QPointF(cx + 3.2, cy_c - 1.6))
+                    p.restore()
 
                     # Glow halo status dot
                     st = prov["status"]
@@ -1177,8 +1205,7 @@ class HoversageWidget(DesktopWidget):
                     name_x = px0 + 48.0
                     right_limit = crect.right() - 14.0
                     if prov["badge"]:
-                        bf = _font(10, "Segoe UI Semibold")
-                        bw = min(pw * 0.36, QFontMetricsF(bf).horizontalAdvance(prov["badge"]) + 12.0)
+                        bw = min(pw * 0.36, _advance(prov["badge"], 10, "Segoe UI Semibold") + 12.0)
                         brect = QRectF(right_limit - bw, py + 2.0, bw, 17.0)
                         p.setPen(Qt.NoPen)
                         p.setBrush(pal["pill_bg"])
@@ -1190,10 +1217,8 @@ class HoversageWidget(DesktopWidget):
                     name_w = max(50.0, right_limit - name_x)
                     plan_str = prov["plan"]
                     if plan_str:
-                        nf = _font(14, "Segoe UI Semibold")
-                        pf = _font(10, "Segoe UI Semibold")
-                        plw = min(58.0, QFontMetricsF(pf).horizontalAdvance(plan_str) + 14.0)
-                        nw = min(name_w - plw - 8.0, QFontMetricsF(nf).horizontalAdvance(prov["name"]) + 4.0)
+                        plw = min(58.0, _advance(plan_str, 10, "Segoe UI Semibold") + 14.0)
+                        nw = min(name_w - plw - 8.0, _advance(prov["name"], 14, "Segoe UI Semibold") + 4.0)
                         _draw_text(p, QRectF(name_x, py, nw, 20), prov["name"], pal["text"], 14, "Segoe UI Semibold", elide=True)
                         plrect = QRectF(name_x + nw + 8.0, py + 1.5, plw, 18.0)
                         p.setPen(Qt.NoPen)
@@ -1223,7 +1248,7 @@ class HoversageWidget(DesktopWidget):
                                 bc = pal["danger"] if used >= 95.0 else pal["warn"] if used >= 75.0 else pal["accent"]
                                 val_c = pal["danger"] if used >= 95.0 else pal["text"]
 
-                                val_w = min(pw * 0.70, QFontMetricsF(_font(12, "Consolas", True)).horizontalAdvance(right_txt) + 3)
+                                val_w = min(pw * 0.70, _advance(right_txt, 12, "Consolas", True) + 3)
                                 _draw_text(p, QRectF(px0, by, pw - val_w - 6, 16), str(b.get("label") or ""), pal["secondary"], 12, elide=True)
                                 _draw_text(p, QRectF(px0 + pw - val_w, by, val_w, 16), right_txt, val_c,
                                            12, "Consolas", bold=True, align=Qt.AlignRight | Qt.AlignVCenter, elide=True)
@@ -1310,8 +1335,9 @@ class HoversageWidget(DesktopWidget):
         p.setPen(QPen(pal["divider"], 1.0))
         p.drawLine(QPointF(x, fy), QPointF(x + w, fy))
 
+        self._last_ago = format_synced_ago(view.get('updated_at'), now_utc)
         sync_left = "Syncing…" if self._refreshing else (
-            f"Synced {format_synced_ago(view.get('updated_at'), now_utc)} · {format_tokens(view['total_tokens'])} tok"
+            f"Synced {self._last_ago} · {format_tokens(view['total_tokens'])} tok"
         )
         _draw_text(p, QRectF(x, fy, w - 174.0, ftr_h), sync_left, pal["secondary"], 11, elide=True)
 

@@ -390,7 +390,7 @@ def tint_params(w, h, dark=True):
             a = arr[:, 3:4] / 255 * FILL_MAX
             k = float(a.mean())
             hit = (k, (arr[:, :3] * a).astype(np.int16))
-            if len(_grad_cache) > 64:
+            if len(_grad_cache) > 24:
                 _grad_cache.clear()
             _grad_cache[key] = hit
         k, add = hit
@@ -403,7 +403,7 @@ def tint_params(w, h, dark=True):
             f = (np.linspace(0, 1, w, dtype=np.float32)[None, :] * 0.5 +
                  np.linspace(0, 1, h, dtype=np.float32)[:, None] * 0.5).reshape(-1, 1)
             add = ((_hex(t[1]) * (1 - f) + _hex(t[2]) * f) * k).astype(np.int16)
-            if len(_grad_cache) > 64:
+            if len(_grad_cache) > 24:
                 _grad_cache.clear()
             _grad_cache[key] = add
     elif t[0] == "auto":
@@ -523,7 +523,7 @@ def bevel(p, path, rect, dark, scale=1.0, cache=True):
         q.scale(res, res)
         _bevel_draw(q, local, QRectF(0, 0, rect.width(), rect.height()), dark, scale)
         q.end()
-        if len(_BEVEL_CACHE) > 160:  # форм немного: карточки виджетов, кнопки, капсулы
+        if len(_BEVEL_CACHE) > 48:  # форм немного: карточки виджетов, кнопки, капсулы
             _BEVEL_CACHE.clear()
         _BEVEL_CACHE[key] = img
     p.save()

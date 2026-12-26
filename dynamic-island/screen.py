@@ -3,12 +3,68 @@
 import applog
 import ctypes
 import os
+import sys
 import threading
+import time
 from ctypes import wintypes as wt
 
 import numpy as np
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QColor, QImage
+
+# Load native Rust liquid_glass (0.5.0+) from sibling desktop-widgets folder or local folder; fallback to NumPy.
+_rust = None
+if not os.environ.get("LIQUID_NO_RUST"):
+    _here = os.path.dirname(os.path.abspath(__file__))
+    _sibling = os.path.join(os.path.dirname(_here), "desktop-widgets")
+    for _cand in (_here, _sibling):
+        if os.path.isdir(_cand) and _cand not in sys.path:
+            sys.path.append(_cand)
+    try:
+        import liquid_glass as _rust
+    except Exception:
+        _rust = None
+
+_k32 = ctypes.WinDLL("kernel32")
+_k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+_k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+_k32.CloseHandle.argtypes = [wt.HANDLE]
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),
+        ("th32DefaultHeapID", ctypes.c_void_p), ("th32ModuleID", wt.DWORD),
+        ("cntThreads", wt.DWORD), ("th32ParentProcessID", wt.DWORD),
+        ("pcPriClassBase", wt.LONG), ("dwFlags", wt.DWORD),
+        ("szExeFile", wt.WCHAR * 260),
+    ]
+
+
+_k32.Process32FirstW.restype = wt.BOOL
+_k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.c_void_p]
+_k32.Process32NextW.restype = wt.BOOL
+_k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.c_void_p]
+
+
+def _pids_by_name(names):
+    """Fast Win32 Toolhelp snapshot (~0.2 ms, zero psutil import or Python Process allocations)."""
+    snap = _k32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if not snap or snap == wt.HANDLE(-1).value:
+        return set()
+    out = set()
+    try:
+        pe = _PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        if _k32.Process32FirstW(snap, ctypes.byref(pe)):
+            while True:
+                if pe.szExeFile.lower() in names:
+                    out.add(int(pe.th32ProcessID))
+                if not _k32.Process32NextW(snap, ctypes.byref(pe)):
+                    break
+    finally:
+        _k32.CloseHandle(snap)
+    return out
 
 user32, gdi32 = ctypes.windll.user32, ctypes.windll.gdi32
 user32.GetDC.restype = wt.HDC
@@ -72,25 +128,19 @@ def include_in_capture(hwnd):
 
 # ---------- снимок и размытие ----------
 
-_WALL = {"key": None, "img": None}
+_WALL = {"key": None, "img": None, "checked": 0.0, "strip_key": None, "strip": None}
 
 
 _WPE = {"at": 0.0, "wins": []}
 
 
 def _wpe_windows():
-    """[(hwnd, (l, t, r, b))] — большие видимые окна Wallpaper Engine (физ. пиксели); раз в 2 с заново."""
-    import time
+    """[(hwnd, (l, t, r, b))] — большие видимые окна Wallpaper Engine (физ. пиксели); раз в 4 с заново."""
     now = time.monotonic()
-    if now - _WPE["at"] < 2.0:
+    if now - _WPE["at"] < 4.0:
         return _WPE["wins"]
     _WPE["at"] = now
-    try:
-        import psutil
-        pids = {p.pid for p in psutil.process_iter(["name"])
-                if (p.info["name"] or "").lower() in ("wallpaper32.exe", "wallpaper64.exe")}
-    except Exception:
-        pids = set()
+    pids = _pids_by_name({"wallpaper32.exe", "wallpaper64.exe"})
     out = []
     if pids:
         pid = wt.DWORD()
@@ -191,8 +241,13 @@ def _windows_under(x, y, limit=4):
     return found
 
 
+_PRINT_LOCK = threading.Lock()
+_PRINT_DIB = {"size": None, "mdc": None, "bmp": None, "old": None, "view": None}
+
+
 def _print_small(hw, rect, x, y, w, h, sw, sh):
-    """Кусок окна hw (PrintWindow: окно само рисует себя, нас в этой картинке нет) -> sw×sh RGB или None."""
+    """Кусок окна hw (PrintWindow: окно само рисует себя, нас в этой картинке нет) -> sw×sh RGB или None.
+    Reuses a single GDI DIB across calls so we don't allocate/free ~15 MB per capture."""
     l, t, r, b = rect
     ww, wh = r - l, b - t
     if ww <= 0 or wh <= 0 or ww * wh > 32_000_000 or user32.IsHungAppWindow(hw):
@@ -200,38 +255,47 @@ def _print_small(hw, rect, x, y, w, h, sw, sh):
     affinity = wt.DWORD()
     if user32.GetWindowDisplayAffinity(hw, ctypes.byref(affinity)) and affinity.value:
         return None
-    sdc = user32.GetDC(None)
-    mdc = gdi32.CreateCompatibleDC(sdc)
-    bmi = _BMI(ctypes.sizeof(_BMI), ww, -wh, 1, 32, 0, 0, 0, 0, 0, 0)
-    bits = ctypes.c_void_p()
-    bmp = gdi32.CreateDIBSection(mdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
-    old = gdi32.SelectObject(mdc, bmp)
-    try:
-        if not (sdc and mdc and bmp and old and bits.value):
+    x0, y0 = max(0, x - l), max(0, y - t)
+    x1, y1 = min(ww, x + w - l), min(wh, y + h - t)
+    if x0 >= x1 or y0 >= y1:
+        return None
+    with _PRINT_LOCK:
+        if _PRINT_DIB["size"] != (ww, wh):
+            if _PRINT_DIB["mdc"]:
+                gdi32.SelectObject(_PRINT_DIB["mdc"], _PRINT_DIB["old"])
+                gdi32.DeleteObject(_PRINT_DIB["bmp"])
+                gdi32.DeleteDC(_PRINT_DIB["mdc"])
+                _PRINT_DIB.update(size=None, mdc=None, bmp=None, old=None, view=None)
+            sdc = user32.GetDC(None)
+            mdc = gdi32.CreateCompatibleDC(sdc)
+            user32.ReleaseDC(None, sdc)
+            bmi = _BMI(ctypes.sizeof(_BMI), ww, -wh, 1, 32, 0, 0, 0, 0, 0, 0)
+            bits = ctypes.c_void_p()
+            bmp = gdi32.CreateDIBSection(mdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+            old = gdi32.SelectObject(mdc, bmp)
+            if not (mdc and bmp and old and bits.value):
+                if old:
+                    gdi32.SelectObject(mdc, old)
+                if bmp:
+                    gdi32.DeleteObject(bmp)
+                if mdc:
+                    gdi32.DeleteDC(mdc)
+                return None
+            view = np.ctypeslib.as_array(ctypes.cast(bits, ctypes.POINTER(ctypes.c_uint8)), (wh, ww, 4))
+            _PRINT_DIB.update(size=(ww, wh), mdc=mdc, bmp=bmp, old=old, view=view)
+        if not user32.PrintWindow(hw, _PRINT_DIB["mdc"], 2):  # PW_RENDERFULLCONTENT — и окна на DirectX/Chromium
             return None
-        if not user32.PrintWindow(hw, mdc, 2):  # PW_RENDERFULLCONTENT — и окна на DirectX/Chromium
-            return None
-        x0, y0 = max(0, x - l), max(0, y - t)
-        x1, y1 = min(ww, x + w - l), min(wh, y + h - t)
-        if x0 >= x1 or y0 >= y1:
-            return None
-        buf = np.ctypeslib.as_array(ctypes.cast(bits, ctypes.POINTER(ctypes.c_uint8)), (wh, ww, 4))
-        part = np.ascontiguousarray(buf[y0:y1, x0:x1])
-        # где окно на самом деле под островом (в пикселях снимка острова): остальное потом — обоями
-        cov = (x0 - (x - l), y0 - (y - t), x1 - (x - l), y1 - (y - t))
-        # кусок острова за краем окна — пока краевыми пикселями (под маской их заменят обои)
-        pads = ((y0 - (y - t), (y + h - t) - y1), (x0 - (x - l), (x + w - l) - x1), (0, 0))
-        if any(a or z for a, z in pads):
-            part = np.pad(part, pads, mode="edge")
-        img = QImage(part.data, part.shape[1], part.shape[0], part.shape[1] * 4, QImage.Format_RGB32)
-        img = img.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).convertToFormat(QImage.Format_RGB888)
-        out = np.frombuffer(img.constBits(), np.uint8, img.sizeInBytes())
-        return out.reshape(sh, img.bytesPerLine())[:, :sw * 3].reshape(sh, sw, 3).copy(), cov
-    finally:
-        gdi32.SelectObject(mdc, old)
-        gdi32.DeleteObject(bmp)
-        gdi32.DeleteDC(mdc)
-        user32.ReleaseDC(None, sdc)
+        part = np.ascontiguousarray(_PRINT_DIB["view"][y0:y1, x0:x1])
+    # где окно на самом деле под островом (в пикселях снимка острова): остальное потом — обоями
+    cov = (x0 - (x - l), y0 - (y - t), x1 - (x - l), y1 - (y - t))
+    # кусок острова за краем окна — пока краевыми пикселями (под маской их заменят обои)
+    pads = ((y0 - (y - t), (y + h - t) - y1), (x0 - (x - l), (x + w - l) - x1), (0, 0))
+    if any(a or z for a, z in pads):
+        part = np.pad(part, pads, mode="edge")
+    img = QImage(part.data, part.shape[1], part.shape[0], part.shape[1] * 4, QImage.Format_RGB32)
+    img = img.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).convertToFormat(QImage.Format_RGB888)
+    out = np.frombuffer(img.constBits(), np.uint8, img.sizeInBytes())
+    return out.reshape(sh, img.bytesPerLine())[:, :sw * 3].reshape(sh, sw, 3).copy(), cov
 
 
 _DESK = {"at": 0.0, "arr": None, "org": (0, 0)}
@@ -322,29 +386,41 @@ def wallpaper_small(x, y, w, h, sw, sh):
         live = _desk_small(x, y, w, h, sw, sh)
     if live is not None and int(live.max()) >= 6:
         return live
-    buf = ctypes.create_unicode_buffer(520)
-    user32.SystemParametersInfoW(0x73, 520, buf, 0)  # SPI_GETDESKWALLPAPER
-    path = buf.value
-    if not path or not os.path.exists(path):
-        path = os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Themes\TranscodedWallpaper")
-    sw_, sh_ = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)  # главный экран, физ. пиксели
-    try:
-        key = (path, os.path.getmtime(path), sw_, sh_)
-    except OSError:
-        key = (path, 0, sw_, sh_)
-    if _WALL["key"] != key:
-        img = QImage(path)
-        if img.isNull():
-            img = QImage(sw_, sh_, QImage.Format_RGB32)
-            img.fill(QColor(40, 42, 50))
-        # как «Заполнение» в Windows: по меньшей стороне, лишнее по краям обрезано
-        img = img.scaled(sw_, sh_, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-        img = img.copy((img.width() - sw_) // 2, (img.height() - sh_) // 2, sw_, sh_).convertToFormat(QImage.Format_RGB32)
-        _WALL["key"], _WALL["img"] = key, img
-    part = _WALL["img"].copy(x, y, w, h).scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-    part = part.convertToFormat(QImage.Format_RGB888)
+    now = time.monotonic()
+    if _WALL["img"] is None or now - _WALL["checked"] > 4.0:
+        _WALL["checked"] = now
+        buf = ctypes.create_unicode_buffer(520)
+        user32.SystemParametersInfoW(0x73, 520, buf, 0)  # SPI_GETDESKWALLPAPER
+        path = buf.value
+        if not path or not os.path.exists(path):
+            path = os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Themes\TranscodedWallpaper")
+        sw_, sh_ = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)  # главный экран, физ. пиксели
+        try:
+            key = (path, os.path.getmtime(path), sw_, sh_)
+        except OSError:
+            key = (path, 0, sw_, sh_)
+        if _WALL["key"] != key:
+            img = QImage(path)
+            if img.isNull():
+                img = QImage(sw_, sh_, QImage.Format_RGB32)
+                img.fill(QColor(40, 42, 50))
+            # Downscale wallpaper directly to 1/4 resolution (~16x less RAM than full-res wallpaper!)
+            qw, qh = max(64, sw_ // 4), max(64, sh_ // 4)
+            img = img.scaled(qw, qh, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+            img = img.copy((img.width() - qw) // 2, (img.height() - qh) // 2, qw, qh).convertToFormat(QImage.Format_RGB32)
+            _WALL.update(key=key, img=img, strip_key=None, strip=None)
+    skey = (_WALL["key"], x, y, w, h, sw, sh)
+    if _WALL["strip_key"] == skey and _WALL["strip"] is not None:
+        return _WALL["strip"]
+    _, _, sw_, sh_ = _WALL["key"]
+    qimg = _WALL["img"]
+    sx, sy = qimg.width() / max(1, sw_), qimg.height() / max(1, sh_)
+    part = qimg.copy(round(x * sx), round(y * sy), max(1, round(w * sx)), max(1, round(h * sy)))
+    part = part.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).convertToFormat(QImage.Format_RGB888)
     out = np.frombuffer(part.constBits(), np.uint8, part.sizeInBytes())
-    return out.reshape(sh, part.bytesPerLine())[:, :sw * 3].reshape(sh, sw, 3).copy()
+    strip = out.reshape(sh, part.bytesPerLine())[:, :sw * 3].reshape(sh, sw, 3).copy()
+    _WALL["strip_key"], _WALL["strip"] = skey, strip
+    return strip
 
 
 def _box(a, r, axis):
@@ -369,12 +445,15 @@ TO_LIGHT, TO_DARK = 0.40, 0.34  # авто-тема: фон светлее — �
 
 def frosted(x, y, w, h, radius=2, haze=50, theme="dark", prev_dark=True):
     """Что под окном острова -> (готовое стекло, яркость фона 0..1). Фоновый поток.
-    Маленькая картинка (её растягивает painter); radius — размытие в уменьшенной копии.
-    Цвет считается ровно как у стекла виджетов (их glass.render): та же насыщенность, то же притемнение
-    и та же дымка по «замутнению» — чтобы остров с настройкой «как у виджетов» и выглядел как виджеты.
-    Раньше дымку клал сам остров, своей формулой (не меньше 45% тёмного), и был заметно темнее виджетов."""
-    # Print a foreign window or use wallpaper. The island never samples its own pixels.
-    small = under_small(x, y, w, h, max(8, w // 6), max(4, h // 6)).astype(np.float32) / 255
+    Uses native Rust liquid_glass.frosted (~0.1 ms, GIL-free) when available, with NumPy fallback."""
+    small_u8 = under_small(x, y, w, h, max(8, w // 6), max(4, h // 6))
+    if _rust is not None and hasattr(_rust, "frosted"):
+        mode = 1 if theme == "dark" else (2 if theme == "light" else 0)
+        out, lum = _rust.frosted(np.ascontiguousarray(small_u8, dtype=np.uint8),
+                                 float(radius), float(haze), mode, bool(prev_dark))
+        out = np.ascontiguousarray(out)
+        return QImage(out.data, out.shape[1], out.shape[0], out.shape[1] * 3, QImage.Format_RGB888).copy(), float(lum)
+    small = small_u8.astype(np.float32) / 255
     if radius > 0:  # дробный радиус (шкала ползунка — island.blur_radius): смесь двух соседних целых
         lo = int(radius)
         f = radius - lo
@@ -451,15 +530,10 @@ _STREAM = {"at": -1e9, "on": False}
 
 def streaming_app_running(max_age=3.0):
     """Запущен OBS (Streamlabs, XSplit, Twitch Studio, vMix)? Список процессов — не чаще раза в max_age секунд."""
-    import time
     now = time.monotonic()
     if now - _STREAM["at"] > max_age:
         _STREAM["at"] = now
-        try:
-            import psutil
-            _STREAM["on"] = any((p.info["name"] or "").lower() in STREAM_APPS for p in psutil.process_iter(["name"]))
-        except Exception:
-            pass
+        _STREAM["on"] = bool(_pids_by_name(STREAM_APPS))
     return _STREAM["on"]
 
 

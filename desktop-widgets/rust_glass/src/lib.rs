@@ -12,40 +12,74 @@ use numpy::{IntoPyArray, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonl
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-/// box-размытие вдоль оси: как glass._box — накопленная сумма по ряду с краями-копиями, разность через 2r+1.
-/// data — (rows, cols, 3) построчно; axis 0 — по строкам (вниз), 1 — по столбцам (вправо).
-fn box_axis(src: &[f32], rows: usize, cols: usize, r: usize, axis: usize, out: &mut [f32], c: &mut Vec<f32>) {
-    let (n, lines) = if axis == 0 { (rows, cols) } else { (cols, rows) };
-    let win = (2 * r + 1) as f32;
-    let len = n + 2 * r + 1;
-    c.resize(len, 0.0);
-    for line in 0..lines {
-        for ch in 0..3 {
-            let at = |i: usize| -> usize {
-                if axis == 0 { (i * cols + line) * 3 + ch } else { (line * cols + i) * 3 + ch }
-            };
-            let first = src[at(0)];
-            let last = src[at(n - 1)];
-            // накопленная сумма ряда [first × (r+1), ряд, last × r] — по порядку, как np.cumsum (float32)
-            let mut acc = 0.0f32;
-            let mut k = 0;
-            for _ in 0..(r + 1) {
-                acc += first;
-                c[k] = acc;
-                k += 1;
+/// Sliding-window 3-channel RGB box blur (edge-replicated, O(1) per pixel, no scratch buffer).
+fn box_axis(src: &[f32], rows: usize, cols: usize, r: usize, axis: usize, out: &mut [f32]) {
+    let inv = 1.0f32 / (2 * r + 1) as f32;
+    if axis == 1 {
+        let stride = cols * 3;
+        for row in 0..rows {
+            let s = &src[row * stride..(row + 1) * stride];
+            let d = &mut out[row * stride..(row + 1) * stride];
+            let (f0, f1, f2) = (s[0], s[1], s[2]);
+            let last_i = (cols - 1) * 3;
+            let (l0, l1, l2) = (s[last_i], s[last_i + 1], s[last_i + 2]);
+            let mut a0 = f0 * (r + 1) as f32;
+            let mut a1 = f1 * (r + 1) as f32;
+            let mut a2 = f2 * (r + 1) as f32;
+            for x in 1..=r {
+                if x < cols {
+                    let o = x * 3;
+                    a0 += s[o]; a1 += s[o + 1]; a2 += s[o + 2];
+                } else {
+                    a0 += l0; a1 += l1; a2 += l2;
+                }
             }
-            for i in 0..n {
-                acc += src[at(i)];
-                c[k] = acc;
-                k += 1;
+            for x in 0..cols {
+                let o = x * 3;
+                d[o] = a0 * inv;
+                d[o + 1] = a1 * inv;
+                d[o + 2] = a2 * inv;
+                let sub = if x >= r {
+                    let p = (x - r) * 3;
+                    (s[p], s[p + 1], s[p + 2])
+                } else {
+                    (f0, f1, f2)
+                };
+                let add = if x + r + 1 < cols {
+                    let p = (x + r + 1) * 3;
+                    (s[p], s[p + 1], s[p + 2])
+                } else {
+                    (l0, l1, l2)
+                };
+                a0 += add.0 - sub.0;
+                a1 += add.1 - sub.1;
+                a2 += add.2 - sub.2;
             }
-            for _ in 0..r {
-                acc += last;
-                c[k] = acc;
-                k += 1;
+        }
+    } else {
+        let stride = cols * 3;
+        let mut acc = vec![0.0f32; stride];
+        let first_row = &src[0..stride];
+        let last_row = &src[(rows - 1) * stride..rows * stride];
+        let fmul = (r + 1) as f32;
+        for i in 0..stride {
+            acc[i] = first_row[i] * fmul;
+        }
+        for y in 1..=r {
+            let sr = if y < rows { &src[y * stride..(y + 1) * stride] } else { last_row };
+            for i in 0..stride {
+                acc[i] += sr[i];
             }
-            for j in 0..n {
-                out[at(j)] = (c[j + 2 * r + 1] - c[j]) / win;
+        }
+        for y in 0..rows {
+            let dr = &mut out[y * stride..(y + 1) * stride];
+            for i in 0..stride {
+                dr[i] = acc[i] * inv;
+            }
+            let sub_r = if y >= r { &src[(y - r) * stride..(y - r + 1) * stride] } else { first_row };
+            let add_r = if y + r + 1 < rows { &src[(y + r + 1) * stride..(y + r + 2) * stride] } else { last_row };
+            for i in 0..stride {
+                acc[i] += add_r[i] - sub_r[i];
             }
         }
     }
@@ -59,15 +93,16 @@ fn blur_lum<'py>(py: Python<'py>, src: PyReadonlyArray3<'py, u8>, r: usize) -> P
     if ch != 3 || h == 0 || w == 0 {
         return Err(PyValueError::new_err("ожидается картинка H×W×3"));
     }
-    let input: Vec<u8> = a.iter().copied().collect(); // по строкам, даже если массив не сплошной
+    let input: Vec<u8> = match a.as_slice() {
+        Some(s) => s.to_vec(),
+        None => a.iter().copied().collect(),
+    };
     let (out, lum) = py.allow_threads(move || {
-        let mut x: Vec<f32> = input.iter().map(|&v| v as f32 / 255.0).collect();
+        let mut x: Vec<f32> = input.iter().map(|&v| v as f32 * (1.0 / 255.0)).collect();
         let mut tmp = vec![0.0f32; x.len()];
-        let mut c = Vec::new();
-        // r = 0 (ползунок «Размытие» на нуле): окно в 1 пиксель ничего не меняет — шесть проходов были впустую
         for _ in 0..(if r == 0 { 0 } else { 3 }) {
-            box_axis(&x, h, w, r, 0, &mut tmp, &mut c);
-            box_axis(&tmp, h, w, r, 1, &mut x, &mut c);
+            box_axis(&x, h, w, r, 0, &mut tmp);
+            box_axis(&tmp, h, w, r, 1, &mut x);
         }
         let mut s = 0.0f64;
         for px in x.chunks_exact(3) {
@@ -682,38 +717,47 @@ fn frame<'py>(
             }
         }
         let bigv = upscale(&toned, hs, ws, hb, wb);
-        // finish — как одноимённая функция выше
-        let mut rgb = vec![0i16; n * 3];
+        // Single-pass finish directly into RGBA out (no intermediate n*3 i16 buffer).
+        let mut out = vec![0u8; n * 4];
+        let fillf = fill.map(|f| (f / 100.0) as f32);
+        let add_slice = add.as_deref();
+        let add_per_px = add_slice.map_or(false, |a| a.len() != 3);
+        let apply_px = |dst: &mut [u8], r0: i16, g0: i16, b0: i16, i: usize| {
+            let lt = light[i];
+            let mut vals = [r0.wrapping_add(lt), g0.wrapping_add(lt), b0.wrapping_add(lt)];
+            if tint_m >= 0 {
+                let tm = tint_m as i16;
+                for c in 0..3 {
+                    let mut v = vals[c].wrapping_mul(tm) >> 6;
+                    if let Some(a) = add_slice {
+                        v = v.wrapping_add(if add_per_px { a[i * 3 + c] } else { a[c] });
+                    }
+                    vals[c] = v;
+                }
+            }
+            dst[0] = vals[0].clamp(0, 255) as u8;
+            dst[1] = vals[1].clamp(0, 255) as u8;
+            dst[2] = vals[2].clamp(0, 255) as u8;
+            dst[3] = match fillf {
+                None => alpha[i],
+                Some(f) => (alpha[i] as f32 * f) as u8,
+            };
+        };
         for y in 0..h {
-            let row = ((y + pad) * wb + pad) * 3;
+            let srow = ((y + pad) * wb + pad) * 3;
+            let drow = y * w;
             for x in 0..w {
-                let s = row + x * 3;
-                let d = (y * w + x) * 3;
-                rgb[d] = bigv[s] as i16;
-                rgb[d + 1] = bigv[s + 1] as i16;
-                rgb[d + 2] = bigv[s + 2] as i16;
+                let s = srow + x * 3;
+                let i = drow + x;
+                apply_px(&mut out[i * 4..i * 4 + 4], bigv[s] as i16, bigv[s + 1] as i16, bigv[s + 2] as i16, i);
             }
         }
         for (j, &b) in band.iter().enumerate() {
-            let d = b as usize * 3;
-            for c in 0..3 {
-                rgb[d + c] = bigv[taps[c][j] as usize * 3 + c] as i16;
-            }
-        }
-        let mut out = vec![0u8; n * 4];
-        let fillf = fill.map(|f| f as f32);
-        for i in 0..n {
-            for c in 0..3 {
-                let mut v = rgb[i * 3 + c].wrapping_add(light[i]);
-                if tint_m >= 0 {
-                    v = v.wrapping_mul(tint_m as i16) >> 6;
-                    if let Some(a) = &add {
-                        v = v.wrapping_add(if a.len() == 3 { a[c] } else { a[i * 3 + c] });
-                    }
-                }
-                out[i * 4 + c] = v.clamp(0, 255) as u8;
-            }
-            out[i * 4 + 3] = match fillf { None => alpha[i], Some(f) => (alpha[i] as f32 * f / 100.0) as u8 };
+            let i = b as usize;
+            let r0 = bigv[taps[0][j] as usize * 3] as i16;
+            let g0 = bigv[taps[1][j] as usize * 3 + 1] as i16;
+            let b0 = bigv[taps[2][j] as usize * 3 + 2] as i16;
+            apply_px(&mut out[i * 4..i * 4 + 4], r0, g0, b0, i);
         }
         // страховка читаемости: фон под стеклом — сам снимок до размытия (если дали), иначе стекло
         let under_ref = und.as_ref().map(|(v, uh, uw)| (v.as_slice(), *uh, *uw));
@@ -725,6 +769,253 @@ fn frame<'py>(
 }
 
 
+/// 1-channel sliding-window box blur (edge-replicated) for native shadow rendering.
+fn box_axis_1ch(src: &[f32], rows: usize, cols: usize, r: usize, axis: usize, out: &mut [f32]) {
+    let inv = 1.0f32 / (2 * r + 1) as f32;
+    if axis == 1 {
+        for row in 0..rows {
+            let s = &src[row * cols..(row + 1) * cols];
+            let d = &mut out[row * cols..(row + 1) * cols];
+            let first = s[0];
+            let last = s[cols - 1];
+            let mut acc = first * (r + 1) as f32;
+            for x in 1..=r {
+                acc += if x < cols { s[x] } else { last };
+            }
+            for x in 0..cols {
+                d[x] = acc * inv;
+                let sub = if x >= r { s[x - r] } else { first };
+                let add = if x + r + 1 < cols { s[x + r + 1] } else { last };
+                acc += add - sub;
+            }
+        }
+    } else {
+        let mut acc = vec![0.0f32; cols];
+        let first_row = &src[0..cols];
+        let last_row = &src[(rows - 1) * cols..rows * cols];
+        let fmul = (r + 1) as f32;
+        for x in 0..cols {
+            acc[x] = first_row[x] * fmul;
+        }
+        for y in 1..=r {
+            let sr = if y < rows { &src[y * cols..(y + 1) * cols] } else { last_row };
+            for x in 0..cols {
+                acc[x] += sr[x];
+            }
+        }
+        for y in 0..rows {
+            let dr = &mut out[y * cols..(y + 1) * cols];
+            for x in 0..cols {
+                dr[x] = acc[x] * inv;
+            }
+            let sub_r = if y >= r { &src[(y - r) * cols..(y - r + 1) * cols] } else { first_row };
+            let add_r = if y + r + 1 < rows { &src[(y + r + 1) * cols..(y + r + 2) * cols] } else { last_row };
+            for x in 0..cols {
+                acc[x] += add_r[x] - sub_r[x];
+            }
+        }
+    }
+}
+
+/// Native two-layer widget shadow (ambient half-res blur + analytic full-res contact shadow) -> RGBA (H×W×4).
+#[pyfunction]
+fn shadow<'py>(py: Python<'py>, w: usize, h: usize, radius: f32, margin: usize, dark: bool) -> PyResult<Bound<'py, PyArray3<u8>>> {
+    let gw = w + 2 * margin;
+    let gh = h + 2 * margin;
+    if gw == 0 || gh == 0 {
+        return Err(PyValueError::new_err("empty shadow size"));
+    }
+    let out = py.allow_threads(move || {
+        let sw = ((gw + 1) / 2).max(2);
+        let sh = ((gh + 1) / 2).max(2);
+        let r_half = radius * 0.5;
+        let hw_s = sw as f32 * 0.5;
+        let hh_s = sh as f32 * 0.5;
+        let bx_s = hw_s - r_half;
+        let by_s = hh_s - r_half;
+        let m_s = (margin + 2) as f32 * 0.5;
+        let mut amb = vec![0.0f32; sw * sh];
+        for y in 0..sh {
+            let py_v = (y as f32 + 0.5 - 3.5 - hh_s).abs() - by_s;
+            let row = &mut amb[y * sw..(y + 1) * sw];
+            for x in 0..sw {
+                let px_v = (x as f32 + 0.5 - hw_s).abs() - bx_s;
+                let ox = px_v.max(0.0);
+                let oy = py_v.max(0.0);
+                let sdf = (ox * ox + oy * oy).sqrt() + px_v.max(py_v).min(0.0) - r_half + m_s;
+                row[x] = (0.5 - sdf).clamp(0.0, 1.0);
+            }
+        }
+        let mut tmp = vec![0.0f32; sw * sh];
+        for _ in 0..3 {
+            box_axis_1ch(&amb, sh, sw, 3, 0, &mut tmp);
+            box_axis_1ch(&tmp, sh, sw, 3, 1, &mut amb);
+        }
+        let amb_k = if dark { 0.26f32 } else { 0.17f32 };
+        let con_k = if dark { 0.22f32 } else { 0.11f32 };
+        // Precompute bilinear x-interpolation weights
+        let fx: Vec<(usize, usize, f32)> = (0..gw).map(|x| {
+            let s = ((x as f32 + 0.5) * sw as f32 / gw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let i = s.floor() as usize;
+            (i, (i + 1).min(sw - 1), s - i as f32)
+        }).collect();
+        let hw_f = gw as f32 * 0.5;
+        let hh_f = gh as f32 * 0.5;
+        let bx_f = hw_f - radius;
+        let by_f = hh_f - radius;
+        let m_f = margin as f32;
+        let mut out = vec![0u8; gw * gh * 4];
+        for y in 0..gh {
+            let sy_f = ((y as f32 + 0.5) * sh as f32 / gh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+            let y0 = sy_f.floor() as usize;
+            let y1 = (y0 + 1).min(sh - 1);
+            let ty = sy_f - y0 as f32;
+            let r0 = &amb[y0 * sw..(y0 + 1) * sw];
+            let r1 = &amb[y1 * sw..(y1 + 1) * sw];
+            let py_v = (y as f32 + 0.5 - 2.0 - hh_f).abs() - by_f;
+            let oy = py_v.max(0.0);
+            let oy2 = oy * oy;
+            let drow = &mut out[y * gw * 4..(y + 1) * gw * 4];
+            for (x, &(x0, x1, tx)) in fx.iter().enumerate() {
+                let top = r0[x0] + (r0[x1] - r0[x0]) * tx;
+                let bot = r1[x0] + (r1[x1] - r1[x0]) * tx;
+                let a_amb = (top + (bot - top) * ty) * amb_k;
+                let px_v = (x as f32 + 0.5 - hw_f).abs() - bx_f;
+                let ox = px_v.max(0.0);
+                let sdf = (ox * ox + oy2).sqrt() + px_v.max(py_v).min(0.0) - radius + m_f;
+                let t = ((2.4 - sdf) * (1.0 / 4.8)).clamp(0.0, 1.0);
+                let a_con = (t * t * (3.0 - 2.0 * t)) * con_k;
+                let a = (1.0 - (1.0 - a_amb) * (1.0 - a_con)).clamp(0.0, 1.0);
+                drow[x * 4 + 3] = (a * 255.0) as u8;
+            }
+        }
+        out
+    });
+    let arr = Array3::from_shape_vec((gh, gw, 4), out).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(arr.into_pyarray(py))
+}
+
+/// Native Dynamic Island frosted glass: fractional blur + luminance + tone + readability contrast -> (RGB u8, lum).
+/// theme_mode: 0 = auto, 1 = dark, 2 = light.
+#[pyfunction]
+fn frosted<'py>(
+    py: Python<'py>,
+    src: PyReadonlyArray3<'py, u8>,
+    radius: f64,
+    haze: f64,
+    theme_mode: u8,
+    prev_dark: bool,
+) -> PyResult<(Bound<'py, PyArray3<u8>>, f64)> {
+    let a = src.as_array();
+    let (h, w, ch) = a.dim();
+    if ch != 3 || h == 0 || w == 0 {
+        return Err(PyValueError::new_err("expected H×W×3 RGB array"));
+    }
+    let input: Vec<u8> = match a.as_slice() {
+        Some(s) => s.to_vec(),
+        None => a.iter().copied().collect(),
+    };
+    let (out, lum) = py.allow_threads(move || {
+        let mut x: Vec<f32> = input.iter().map(|&v| v as f32 * (1.0 / 255.0)).collect();
+        if radius > 0.0 {
+            let lo = radius.floor() as usize;
+            let frac = (radius - lo as f64) as f32;
+            let mut tmp = vec![0.0f32; x.len()];
+            let mut a_buf = x.clone();
+            if lo > 0 {
+                for _ in 0..3 {
+                    box_axis(&a_buf, h, w, lo, 0, &mut tmp);
+                    box_axis(&tmp, h, w, lo, 1, &mut a_buf);
+                }
+            }
+            if frac >= 0.02 {
+                let hi = lo + 1;
+                for _ in 0..3 {
+                    box_axis(&x, h, w, hi, 0, &mut tmp);
+                    box_axis(&tmp, h, w, hi, 1, &mut x);
+                }
+                let keep = 1.0 - frac;
+                for (dst, &av) in x.iter_mut().zip(a_buf.iter()) {
+                    *dst = av * keep + *dst * frac;
+                }
+            } else {
+                x = a_buf;
+            }
+        }
+        let n = h * w;
+        let mut s = 0.0f64;
+        for px in x.chunks_exact(3) {
+            s += (px[0] * 0.3 + px[1] * 0.59 + px[2] * 0.11) as f64;
+        }
+        let lum = s / n as f64;
+        let dark = match theme_mode {
+            1 => true,
+            2 => false,
+            _ => lum < (if prev_dark { 0.40 } else { 0.34 }),
+        };
+        let vivid = if haze >= 0.0 { 0.0f32 } else { (haze / -50.0).min(1.0) as f32 };
+        let t = (haze.clamp(0.0, 100.0) / 100.0) as f64;
+        let k = (if dark { 0.95 * t.powf(0.9) } else { 0.97 * t.powf(0.5) }) as f32;
+        let keep = 1.0 - k;
+        let (sat, mul, base) = if dark {
+            (0.5 + 0.6 * vivid, 0.8 + 0.15 * vivid, [0.12f32, 0.12, 0.14])
+        } else {
+            (1.15 + 0.35 * vivid, 1.0f32, [0.93f32, 0.93, 0.95])
+        };
+        for px in x.chunks_exact_mut(3) {
+            let gray = (px[0] + px[1] + px[2]) * (1.0 / 3.0);
+            for c in 0..3 {
+                let mut v = gray + (px[c] - gray) * sat;
+                if dark {
+                    v *= mul;
+                }
+                px[c] = (v * keep + base[c] * k).clamp(0.0, 1.0);
+            }
+        }
+        // Readability contrast guard (same contrast >= 3.5 rule as screen._readable)
+        let fg: f64 = if dark { 0.92 } else { 0.0123 };
+        let contrast = 3.5f64;
+        let limit = if dark { (fg + 0.05) / contrast - 0.05 } else { contrast * (fg + 0.05) - 0.05 };
+        let target = if dark { 0.05f32 } else { 0.97f32 };
+        let q = if dark { 90.0 } else { 10.0 };
+        let kth = (round_even(q / 100.0 * (n - 1) as f64) as usize).min(n - 1);
+        let mut lbuf = vec![0.0f32; n];
+        let mut is_bad = |blend: f32| -> bool {
+            for (i, px) in x.chunks_exact(3).enumerate() {
+                let r = px[0] + (target - px[0]) * blend;
+                let g = px[1] + (target - px[1]) * blend;
+                let b = px[2] + (target - px[2]) * blend;
+                lbuf[i] = lum3(r, g, b);
+            }
+            let (_, v, _) = lbuf.select_nth_unstable_by(kth, |a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            if dark { (*v as f64) > limit } else { (*v as f64) < limit }
+        };
+        let mut blend = 0.0f32;
+        if is_bad(0.0) {
+            let (mut lo, mut hi) = (0.0f32, 1.0f32);
+            for _ in 0..6 {
+                let mid = (lo + hi) * 0.5;
+                if is_bad(mid) { lo = mid; } else { hi = mid; }
+            }
+            blend = hi;
+        }
+        let mut out = vec![0u8; x.len()];
+        if blend > 0.0 {
+            for (o, &v) in out.iter_mut().zip(x.iter()) {
+                *o = ((v + (target - v) * blend).clamp(0.0, 1.0) * 255.0) as u8;
+            }
+        } else {
+            for (o, &v) in out.iter_mut().zip(x.iter()) {
+                *o = (v * 255.0) as u8;
+            }
+        }
+        (out, lum)
+    });
+    let arr = Array3::from_shape_vec((h, w, 3), out).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok((arr.into_pyarray(py), lum))
+}
+
+
 #[pymodule]
 fn liquid_glass(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(scene, m)?)?;
@@ -733,6 +1024,8 @@ fn liquid_glass(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(finish, m)?)?;
     m.add_function(wrap_pyfunction!(glow, m)?)?;
     m.add_function(wrap_pyfunction!(frame, m)?)?;
+    m.add_function(wrap_pyfunction!(shadow, m)?)?;
+    m.add_function(wrap_pyfunction!(frosted, m)?)?;
     m.add("VERSION", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

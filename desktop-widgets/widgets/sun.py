@@ -78,8 +78,16 @@ class SunWidget(DesktopWidget):
 
     def paintEvent(self, event):
         super().paintEvent(event)  # стекло
-        p = QPainter(self)
-        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+        name = self.data.get("name", "") if self.data else ""
+        if not self.data or "error" in self.data:
+            key = ("err", self.shape(), name, self.data.get("error") if self.data else None)
+        else:
+            now = self.local_now()
+            key = (self.shape(), name, self.data["daily"]["sunrise"][0], self.data["daily"]["sunset"][0],
+                   now.strftime("%Y%m%d%H%M"))
+        self.paint_layer(key, self._draw_sun)
+
+    def _draw_sun(self, p):
         r = QRectF(self.card()).adjusted(18, 12, -18, -12)
         dark = bool(self.dark)
         fg = QColor("#ededf0") if dark else QColor("#151517")

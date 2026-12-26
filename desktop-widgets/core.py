@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from PySide6.QtCore import QEvent, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetricsF, QGuiApplication, QLinearGradient, QPainter,
-                           QPainterPath, QPen, QImage, QPixmap, QRadialGradient)
+                           QPainterPath, QPen, QImage, QPixmap, QPixmapCache, QRadialGradient)
 from PySide6.QtWidgets import QApplication, QFrame, QMenu, QWidget
 
 import glass
@@ -262,6 +262,7 @@ class Activity:
 
     def start(self):
         if self.timer is None:
+            QPixmapCache.setCacheLimit(12288)
             self.wpe = glass.live_wallpaper_running()
             # «Под ярлыками» и «В рабочем столе» убраны (20.11.2026): виджеты — всегда обычные окна на рабочем столе,
             # даже если в старых настройках режим был включён
@@ -370,13 +371,16 @@ class Activity:
         # а каждый такт — снимок экрана и пересчёт стекла у всех виджетов
         # живые обои в движении — по «Частоте акрила» (это и есть то, что видно глазом: под стеклом движется
         # картинка); раньше тут были жёсткие 5 раз в секунду, и выбор частоты ничего не менял
-        rate = 250 if self.mode == "fullscreen" else glass_ms() if moving else 200 if idle else min(50, glass_ms())
+        rate = 250 if self.mode == "fullscreen" else glass_ms() if moving else 200 if (idle or not self.wpe) else min(50, glass_ms())
         # «Повышенное обновление» (120 Гц): стекло обновляется ПОСТОЯННО, даже когда мышь стоит и ничего не
         # движется — фон под виджетами успевает за всем сразу. Не трогаем только игру на весь экран и виджеты,
         # целиком закрытые окном (их не видно)
-        boost = GLASS_HZ >= 60 and self.mode in ("desktop", "window")
+        boost = GLASS_HZ >= 60 and self.mode in ("desktop", "window") and bool(self.wpe)
         if boost:
             rate = glass_ms()
+        want_type = Qt.CoarseTimer if rate >= 200 else Qt.PreciseTimer
+        if self.timer.timerType() != want_type:
+            self.timer.setTimerType(want_type)
         if self.timer.interval() != rate:
             self.timer.setInterval(rate)
         groups = {}
@@ -394,6 +398,9 @@ class Activity:
         # 10.12.2026: пока какой-то виджет тащат мышью, остальные экран не снимают (снимок тормозит DWM — перенос
         # лагал); тащимый обновляет своё стекло сам из moveEvent
         dragging = any(getattr(w, "_drag", None) is not None for w in self.widgets())
+        app_cfg = config.section("app")
+        cur_fill = None if app_cfg.get("acrylic", True) else app_cfg.get("fill")
+        cur_blur, cur_haze = skins.glass_params(app_cfg.get("blur"), app_cfg.get("haze"))
         for w in self.widgets():
             if dragging:
                 break
@@ -402,6 +409,14 @@ class Activity:
             if w.busy or w.interval is None or not w.isVisible() or w.isMinimized() \
                     or pnow < w.due - min(0.2, w.interval * 0.0004):
                 continue
+            # Static Windows wallpaper: once glass matches current skin/theme/size, skip worker pool polling completely.
+            # Wallpaper changes (Activity.check), drags (moveEvent), and skin/theme edits clear last_src or rebuild().
+            if not self.wpe and w.last_src is not None and w.glass_img is not None:
+                card_sz = w.card().size()
+                if w.glass_img.size() == card_sz and getattr(w, "glass_ver", None) == (
+                        skins.version, skins.theme(w.glass_theme()), cur_fill, cur_blur, cur_haze, card_sz):
+                    w.due = pnow + 4.0
+                    continue
             win, monitor = self.win_rect(w, True)
             # снимков одного монитора в работе одновременно: при высокой «Частоте акрила» — два (пока один
             # считает стекло, второй уже снимает экран), иначе один
@@ -504,6 +519,11 @@ class Activity:
                         w.place()
                     if w.isVisible():
                         w.setup_capture()
+            DesktopWidget.wall_checked = time.monotonic()
+            if glass.wallpaper.changed():
+                for w in self.widgets():
+                    w.last_src = None
+                    w.rebuild()
         mode = glass.foreground()
         refresh = False
         # Впереди сам рабочий стол (Win+D, «Свернуть все», клик по пустому столу). На «Показать рабочий стол»
@@ -832,9 +852,6 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         self._hover_amp = 0.0
         self._hover_target = 0.0
         self._hover_last = 0.0
-        # обои сменились — перерисовать стекло
-        self.wall_timer = QTimer(self, interval=5000, timeout=self.check_wallpaper)
-        self.wall_timer.start()
         # как часто смотреть под стекло (мс или None — не смотреть); выбирает set_rate
         self.interval = None
         self.due = 0.0
@@ -1620,7 +1637,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         key = (round(card.width(), 2), round(card.height(), 2), skins.version, round(res, 3), phase)
         img = _LIGHTS_CACHE.get(key)
         if img is None:
-            if len(_LIGHTS_CACHE) > 32:
+            if len(_LIGHTS_CACHE) > 24:
                 _LIGHTS_CACHE.clear()
             img = QImage(max(1, round((card.width() + 2 * m) * res)), max(1, round((card.height() + 2 * m) * res)),
                          QImage.Format_ARGB32_Premultiplied)
@@ -1811,7 +1828,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         if img is None:
             for old in [k for k in _RIM_CACHE if k[3] != skins.version]:
                 del _RIM_CACHE[old]
-            if len(_RIM_CACHE) > 64:
+            if len(_RIM_CACHE) > 24:
                 _RIM_CACHE.clear()
             img = QImage(max(1, round((card.width() + 2 * m) * res)), max(1, round((card.height() + 2 * m) * res)),
                          QImage.Format_ARGB32_Premultiplied)
@@ -1852,7 +1869,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             shape = QPainterPath()
             shape.addRoundedRect(QRectF(0, 0, card.width(), card.height()), RADIUS, RADIUS)
             img = skins.glow_image(shape, card.width(), card.height(), M, cols[0], cols[1], res=res)
-            if len(_GLOW_CACHE) > 64:
+            if len(_GLOW_CACHE) > 24:
                 _GLOW_CACHE.clear()
             _GLOW_CACHE[key] = img
         p.save()
@@ -2187,7 +2204,6 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         self._drag = None
         hide_snap_guides()
         self.hover.stop()
-        self.wall_timer.stop()
         activity._widgets = None
         if getattr(self, "_bd", None):
             self._bd.destroy()

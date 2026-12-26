@@ -90,14 +90,16 @@ class MoonWidget(DesktopWidget):
 
     def paintEvent(self, event):
         super().paintEvent(event)  # стекло
-        p = QPainter(self)
-        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
+        age = moon_age()
+        self.paint_layer(round(age, 2), lambda p, a=age: self._draw_moon(p, a))
+
+    def _draw_moon(self, p, age):
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
         r = QRectF(self.card()).adjusted(16, 14, -16, -14)
         dark = bool(self.dark)
         fg = QColor("#ededf0") if dark else QColor("#151517")
         dim = QColor(fg)
         dim.setAlpha(140)
-        age = moon_age()
         light = (1 - math.cos(2 * math.pi * age / SYNODIC)) / 2
         size = 70
         key = (round(age, 2), dark)
