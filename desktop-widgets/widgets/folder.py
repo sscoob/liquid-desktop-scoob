@@ -554,7 +554,8 @@ def draw_stack(p, rect, paths, dark, more):
 
 def item_menu(parent, widget, path):
     """Правый клик по значку: открыть, показать в Проводнике, убрать из папки (перенесённый со стола — вернуть)."""
-    menu = QMenu(parent)
+    import core
+    menu = core.make_menu(dark=bool(getattr(widget, "dark", True)))
     menu.addAction(tr("Открыть"), lambda: widget.launch(path))
     if os.path.exists(path) and path not in widget.moved():
         menu.addAction(tr("Показать в Проводнике"), lambda: _reveal(path))

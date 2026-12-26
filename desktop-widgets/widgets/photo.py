@@ -285,7 +285,8 @@ class PhotoWidget(DesktopWidget):
 
     def ask(self):
         """Что показывать — меню у курсора: фото или папка. Само всплывает, когда «Фото» включают без фото."""
-        menu = QMenu()
+        import core
+        menu = core.make_menu(dark=bool(self.dark))
         menu.addAction(tr("Выбрать фото…"), self.pick_files)
         menu.addAction(tr("Выбрать папку (слайдшоу)…"), self.pick_folder)
         menu.exec(QCursor.pos())

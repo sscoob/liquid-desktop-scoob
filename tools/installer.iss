@@ -10,8 +10,8 @@
 [Setup]
 AppId={{041097B1-ED58-4172-96FC-18825ED2F628}
 AppName=Liquid Desktop Scoob
-AppVersion=0.3.0 ({#Build})
-AppVerName=Liquid Desktop Scoob 0.3.0
+AppVersion=0.4.0 ({#Build})
+AppVerName=Liquid Desktop Scoob 0.4.0
 AppPublisher=sscoob
 AppPublisherURL=https://github.com/sscoob/liquid-desktop-scoob
 AppCopyright=(c) 2026 Hirtou - https://github.com/Hirtou
@@ -67,10 +67,8 @@ Type: files; Name: "{app}\dynamic-island\*.py"
 Source: "{#Src}\*"; DestDir: "{app}"; Excludes: "*.bat,config.json,*.log,__pycache__"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{userprograms}\Liquid Desktop Scoob\{cm:Widgets}"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\desktop-widgets\main.py"""; WorkingDir: "{app}\desktop-widgets"; IconFilename: "{app}\liquid.ico"
-Name: "{userprograms}\Liquid Desktop Scoob\{cm:Island}"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\dynamic-island\main.py"""; WorkingDir: "{app}\dynamic-island"; IconFilename: "{app}\liquid.ico"
-Name: "{userdesktop}\Liquid Desktop Scoob - {cm:Widgets}"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\desktop-widgets\main.py"""; WorkingDir: "{app}\desktop-widgets"; IconFilename: "{app}\liquid.ico"; Tasks: desktopicons
-Name: "{userdesktop}\Liquid Desktop Scoob - {cm:Island}"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\dynamic-island\main.py"""; WorkingDir: "{app}\dynamic-island"; IconFilename: "{app}\liquid.ico"; Tasks: desktopicons
+Name: "{userprograms}\Liquid Desktop Scoob"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\desktop-widgets\main.py"""; WorkingDir: "{app}\desktop-widgets"; IconFilename: "{app}\liquid.ico"
+Name: "{userdesktop}\Liquid Desktop Scoob"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\desktop-widgets\main.py"""; WorkingDir: "{app}\desktop-widgets"; IconFilename: "{app}\liquid.ico"; Tasks: desktopicons
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LiquidDesktopScoobWidgets"; ValueData: """{app}\python\pythonw.exe"" ""{app}\desktop-widgets\main.py"" --tray"; Tasks: startwidgets
@@ -116,14 +114,14 @@ begin
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', Name);
 end;
 
-// задача Планировщика «при входе» (виджеты создают её сами, 0.5.0) — тоже только своя
+// задачи Планировщика «при входе» (виджеты и остров) — тоже только свои
 procedure DropTask;
 var
   Code: Integer;
 begin
-  Exec('powershell.exe', '-NoProfile -Command "$t = Get-ScheduledTask -TaskName ''LiquidDesktopScoob Widgets'' -ErrorAction SilentlyContinue; ' +
+  Exec('powershell.exe', '-NoProfile -Command "foreach ($tn in @(''LiquidDesktopScoob Widgets'', ''LiquidDesktopScoob Island'')) { $t = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue; ' +
        'if ($t -and ($t.Actions | Where-Object { $_.Arguments -like ''*' + ExpandConstant('{app}') + '\*'' })) ' +
-       '{ Unregister-ScheduledTask -TaskName ''LiquidDesktopScoob Widgets'' -Confirm:$false }"', '', SW_HIDE, ewWaitUntilTerminated, Code);
+       '{ Unregister-ScheduledTask -TaskName $tn -Confirm:$false } }"', '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

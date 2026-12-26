@@ -7,7 +7,7 @@ Fork of [Hirtou/liquid-desktop](https://github.com/Hirtou/liquid-desktop) under 
 **Glass desktop widgets and a Dynamic Island for Windows**
 **Стеклянные виджеты рабочего стола и «Динамический остров» для Windows**
 
-![version](https://img.shields.io/badge/version-0.3.0-000000?style=flat-square)
+![version](https://img.shields.io/badge/version-0.4.0-000000?style=flat-square)
 ![platform](https://img.shields.io/badge/Windows-10%20%7C%2011-ffffff?style=flat-square&labelColor=000000)
 ![python](https://img.shields.io/badge/Python-3.12-ffffff?style=flat-square&labelColor=000000)
 ![license](https://img.shields.io/badge/license-MIT-000000?style=flat-square)
@@ -79,7 +79,7 @@ Liquid Desktop is two small open-source apps written in Python + PySide6:
 appears at the top of the widgets window (and in the tray menu) — one click, your widgets and settings stay. **Uninstall:** Windows Settings → Apps → Liquid Desktop Scoob.
 
 Prefer no installer? Download **`LiquidDesktop-portable-win64.zip`** instead, unpack it anywhere and
-double-click **`Start widgets.bat`** / **`Start Dynamic Island.bat`**. To remove it, quit both apps and delete the folder.
+double-click **`Start Liquid Desktop Scoob.bat`**. To remove it, quit both apps and delete the folder.
 
 ### Run from source (with your own Python)
 

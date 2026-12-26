@@ -288,8 +288,13 @@ class Switch(QAbstractButton):
         p.drawRoundedRect(knob, d / 2, d / 2)
 
 
+def _on_accent():
+    c = QColor(skins.ACCENT)
+    return QColor("#0b0b0e") if (0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()) > 152 else QColor("#ffffff")
+
+
 class TitleButton(QAbstractButton):
-    """Круглая стеклянная кнопка окна: ✕ (закрыть), – (свернуть), жучок («Сообщить о баге»), сердечко («Поддержать автора»)."""
+    """Круглая стеклянная кнопка окна: ✕ (закрыть), – (свернуть), шестерёнка («Настройки»), жучок («Сообщить о баге»)."""
 
     def __init__(self, kind="close", text=""):
         super().__init__(cursor=Qt.PointingHandCursor)
@@ -318,7 +323,7 @@ class TitleButton(QAbstractButton):
             pill = QPainterPath()
             pill.addRoundedRect(r, 15.5, 15.5)
             skins.bevel(p, pill, r, dark, 0.45)
-        p.setPen(QPen(QColor("white" if self.active else "#f5f6fb" if dark else "#2a2c33"), 1.6, Qt.SolidLine,
+        p.setPen(QPen(_on_accent() if self.active else QColor("#f5f6fb" if dark else "#2a2c33"), 1.6, Qt.SolidLine,
                       Qt.RoundCap))
         if self.label:
             p.drawText(QRectF(30, 0, self.width() - 38, 31), Qt.AlignVCenter | Qt.AlignLeft, self.label)
@@ -355,16 +360,6 @@ class TitleButton(QAbstractButton):
             gear.closeSubpath()
             p.drawPath(gear)
             p.drawEllipse(c, 2.6, 2.6)
-        elif self.kind == "heart":  # сердечко — «Поддержать автора»
-            heart = QPainterPath()
-            heart.moveTo(16, 22.6)
-            heart.cubicTo(9.2, 17.8, 8.6, 13.6, 10.6, 11.4)
-            heart.cubicTo(12.4, 9.5, 15.0, 10.0, 16, 12.2)
-            heart.cubicTo(17.0, 10.0, 19.6, 9.5, 21.4, 11.4)
-            heart.cubicTo(23.4, 13.6, 22.8, 17.8, 16, 22.6)
-            p.setPen(QPen(QColor("#ff5c7a"), 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-            p.setBrush(QColor(255, 92, 122, 150 if hover else 70))
-            p.drawPath(heart)
         else:
             p.drawLine(c + QPointF(-s, -s), c + QPointF(s, s))
             p.drawLine(c + QPointF(-s, s), c + QPointF(s, -s))
@@ -458,10 +453,11 @@ class PillButton(QAbstractButton):
         if self.accent:
             r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(ACCENT).lighter(112 if self.underMouse() else 100) if self.isEnabled()
-                       else QColor(47, 107, 255, 120))
+            acc = QColor(skins.ACCENT)
+            p.setBrush(acc.lighter(112 if self.underMouse() else 100) if self.isEnabled()
+                       else QColor(acc.red(), acc.green(), acc.blue(), 120))
             p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
-            p.setPen(QColor("#ffffff"))
+            p.setPen(_on_accent())
             p.drawText(r, Qt.AlignCenter, self.text())
             return
         dark = bool(self.window().dark)
@@ -653,7 +649,7 @@ class Segmented(QWidget):
         for cell, (_, text) in zip(cells, self.options):
             p.drawText(cell, Qt.AlignCenter, text)
         p.setClipPath(path)
-        p.setPen(QColor("white"))
+        p.setPen(_on_accent())
         for cell, (_, text) in zip(cells, self.options):
             p.drawText(cell, Qt.AlignCenter, text)
 
@@ -1378,18 +1374,24 @@ class StagePreview(Preview):
         p.end()
 
 
+class SettingsStagePreview(StagePreview):
+    """Slightly narrower stage preview for Settings so the 3-pane layout never clips toggles on compact windows."""
+    W, H = 440, 280
+    PREFIX = "stage2s_"
+
+
 class StageBox(QWidget):
     """Сцена: большое превью по центру. preview — как у карточки (её берёт очередь превью каталога)."""
 
-    def __init__(self, cls):
+    def __init__(self, cls, preview_cls=StagePreview):
         super().__init__()
-        self.preview = StagePreview(cls)
+        self.preview = preview_cls(cls)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addStretch()
         lay.addWidget(self.preview, alignment=Qt.AlignHCenter)
         lay.addStretch()
-        self.setMinimumHeight(StagePreview.H + 20)
+        self.setMinimumHeight(preview_cls.H + 20)
 
 
 class IconChip(QAbstractButton):
@@ -1525,7 +1527,7 @@ class Catalog(DesktopWidget):
         super().__init__()
         # своя тема у каталога не задана — та же, что выбрана для всех виджетов («Тема» внизу каталога)
         self.cfg.setdefault("theme", config.section("app").get("theme", "auto"))
-        self.setWindowTitle(tr("Виджеты"))
+        self.setWindowTitle("Liquid Desktop Scoob")
         self.setWindowIcon(make_icon())
         self.instances = {}
         self.cards = {}
@@ -1580,15 +1582,9 @@ class Catalog(DesktopWidget):
         self.gear_btn.clicked.connect(lambda: self.show_section("settings"))
         head.addWidget(self.gear_btn, alignment=Qt.AlignTop)
         head.addSpacing(6)
-        support_btn = TitleButton("heart", tr("Поддержать автора"))
-        support_btn.setToolTip(tr("Поддержать автора") + "\n"
-                               + tr("Откроет страницу проекта на Boosty. Программа бесплатная — это по желанию."))
-        support_btn.clicked.connect(bugreport.support)
-        head.addWidget(support_btn, alignment=Qt.AlignTop)
-        head.addSpacing(6)
         bug_btn = TitleButton("bug", tr("Сообщить о баге"))
         bug_btn.setToolTip(tr("Сообщить на GitHub"))
-        bug_btn.clicked.connect(bugreport.open_issue)
+        bug_btn.clicked.connect(bugreport.report)
         head.addWidget(bug_btn, alignment=Qt.AlignTop)
         head.addSpacing(6)
         minimize = TitleButton("min")
@@ -1676,7 +1672,7 @@ class Catalog(DesktopWidget):
             полное пояснение — в подсказке при наведении."""
             box = QVBoxLayout()
             box.setSpacing(1)
-            label = QLabel(text)
+            label = QLabel(text, wordWrap=True)
             label.setToolTip(tip)
             box.addWidget(label)
             note = QLabel(note, objectName="dim", wordWrap=True)
@@ -1692,6 +1688,7 @@ class Catalog(DesktopWidget):
 
         def card(title, sub=None):
             c, g = sections.section_card(title, sub)
+            g.setHorizontalSpacing(10)
             g.setColumnStretch(0, 1)
             g.setColumnStretch(3, 0)
             return c, g
@@ -1700,12 +1697,27 @@ class Catalog(DesktopWidget):
         # ---- запуск и работа
         box, grid = card(tr("Запуск и работа"))
         r = 0
-        self.autostart = Switch()
-        self.autostart.set_quiet(autostart_enabled())
-        self.autostart.toggled.connect(set_autostart)
-        r = add(grid, r, tr("Запускать с Windows"), self.autostart,
-                tr("Виджеты сами запускаются при входе в Windows — тихо, значком в трее."),
-                tr("Тихо, значком в трее"))
+        w_on, i_on = startup_state()
+        has_island = bool(sections.island_dir())
+        self.autostart_both = Switch()
+        self.autostart_both.set_quiet(w_on and (i_on or not has_island))
+        self.autostart_both.toggled.connect(self.set_startup_both)
+        r = add(grid, r, tr("Запускать оба с Windows"), self.autostart_both,
+                tr("Одним переключателем включить или выключить запуск и виджетов, и динамического острова при старте Windows. Окно настроек при запуске не открывается."),
+                tr("Виджеты и остров в фоне — окно настроек не открывается"))
+        self.autostart = self.autostart_widgets = Switch()
+        self.autostart_widgets.set_quiet(w_on)
+        self.autostart_widgets.toggled.connect(self.set_startup_widgets)
+        r = add(grid, r, tr("Запускать виджеты с Windows"), self.autostart_widgets,
+                tr("Виджеты сами запускаются при входе в Windows — тихо, значком в трее (окно настроек не открывается)."),
+                tr("Только виджеты, тихо в трее"))
+        self.autostart_island = Switch()
+        self.autostart_island.set_quiet(i_on)
+        self.autostart_island.setEnabled(has_island)
+        self.autostart_island.toggled.connect(self.set_startup_island)
+        r = add(grid, r, tr("Запускать остров с Windows"), self.autostart_island,
+                tr("Динамический остров запускается при входе в Windows — работает независимо от виджетов (окно настроек не открывается)."),
+                tr("Только динамический остров, тихо в фоне") if has_island else tr("Динамический остров не найден рядом с виджетами."))
         game_tip = tr("Пока открыта игра или видео на весь экран, виджеты замирают на всех мониторах:\n"
                       "не рисуют, не снимают стекло и не опрашивают датчики, пинг и плеер.\n"
                       "Закрыл или свернул игру — сразу оживают со свежими данными.\n"
@@ -1821,7 +1833,7 @@ class Catalog(DesktopWidget):
                  tr("Плотность стекла без акрила"))):
             value = app.get(key, default)
             slider = QSlider(Qt.Horizontal, minimum=lo, maximum=hi, value=value)
-            slider.setFixedWidth(170)
+            slider.setFixedWidth(135)
             slider.valueChanged.connect(lambda v, k=key: self.set_glass(k, v))
             label = QLabel(f"{value}{unit}", objectName="dim")
             label.setFixedWidth(42)
@@ -2024,6 +2036,8 @@ class Catalog(DesktopWidget):
                     self.slide_in(w, 1 if order.index(new) > order.index(old) else -1, 18, 260)
         if name == "widgets":
             self.refresh_previews()
+        elif name == "settings":
+            self.sync_startup_switches()
 
     def slide_in(self, w, direction, shift=40, ms=340):
         """Страница въезжает со стороны выбранного раздела и проявляется — вслед за каплей переключателя."""
@@ -2367,6 +2381,25 @@ class Catalog(DesktopWidget):
             w.interval = None  # set_rate заново посчитает интервал по новой частоте
             w.set_rate()
         self.set_rate()
+
+    def sync_startup_switches(self):
+        w_on, i_on = startup_state()
+        has_island = bool(sections.island_dir())
+        self.autostart_widgets.set_quiet(w_on)
+        self.autostart_island.set_quiet(i_on)
+        self.autostart_both.set_quiet(w_on and (i_on or not has_island))
+
+    def set_startup_both(self, on):
+        set_startup_components(widgets=bool(on), island=bool(on))
+        self.sync_startup_switches()
+
+    def set_startup_widgets(self, on):
+        set_startup_components(widgets=bool(on))
+        self.sync_startup_switches()
+
+    def set_startup_island(self, on):
+        set_startup_components(island=bool(on))
+        self.sync_startup_switches()
 
     def set_app_flag(self, key, on):
         config.section("app")[key] = bool(on)
@@ -2880,10 +2913,10 @@ class Catalog(DesktopWidget):
     def build_settings_pane(self, groups):
         """«Настройки» в духе галереи: слева группы, по центру — виджет со стеклом по текущим настройкам
         (меняешь ползунки — меняется он), справа — карточка выбранной группы (те же переключатели, что были)."""
-        pane = pagekit.ThreePane(options_width=500)  # ползунки стекла с подписями шире обычной колонки
+        pane = pagekit.ThreePane(options_width=400)
         # на сцене — «Вода»: превью — снимок, и часы на нём стояли бы на времени снимка
         sample = next((c for c in widgets.ALL if c.key == "water"), widgets.ALL[0])
-        self.settings_stage = StageBox(sample)
+        self.settings_stage = StageBox(sample, preview_cls=SettingsStagePreview)
         head = pagekit.Head()
         pane.center.addStretch(1)
         pane.center.addWidget(self.settings_stage)
@@ -2916,16 +2949,14 @@ class Catalog(DesktopWidget):
             pane.opts_lay.addWidget(card)
             rows.append((row, card))
         pane.list_lay.addStretch()
-        # о программе — под списком: сборка, ошибка, поддержка
-        about, lay = pagekit.options_card("Liquid Desktop")
-        build = updater.local_build()
-        note = QLabel(tr("Сборка {}").format(build) if build else tr("Запущено из исходников"), objectName="dim")
+        # о программе — под списком: версия и сообщение о баге
+        about, lay = pagekit.options_card("Liquid Desktop Scoob")
+        note = QLabel(bugreport.version(), objectName="dim")
         note.setStyleSheet("font-size: 12px;")
         lay.addWidget(note)
-        for text, fn in ((tr("Сообщить о баге"), bugreport.open_issue), (tr("Поддержать автора"), bugreport.support)):
-            b = PillButton(text)
-            b.clicked.connect(lambda _=False, f=fn: f())
-            lay.addWidget(b)
+        b = PillButton(tr("Сообщить о баге"))
+        b.clicked.connect(bugreport.report)
+        lay.addWidget(b)
         pane.list_lay.addWidget(about)
         pane.opts_lay.addStretch()
         pick = config.section("app").get("settings_pick", len(rows) - 1)  # по умолчанию — «Стекло виджетов»
@@ -3092,16 +3123,18 @@ class Catalog(DesktopWidget):
             seg.changed.connect(lambda n, c=cls: self.set_widget_shape(c, n))
             lay.addWidget(seg)
             self.opts_lay.addWidget(card)
-        if inst is not None and inst.resizable() and inst.base:
-            card, lay = section_card(tr("Размер"))
-            cur = min(DesktopWidget.SIZES, key=lambda k: abs(k - inst.scale()))
-            seg = Segmented([(str(k), f"{k * 100:.0f}") for k in DesktopWidget.SIZES], str(cur))
-            seg.changed.connect(lambda v, w=inst: w.set_scale(float(v)))
-            lay.addWidget(seg)
-            note = QLabel(tr("в процентах · на виджете: Ctrl + колесо мыши"), objectName="dim")
-            note.setStyleSheet("font-size: 12px;")
-            lay.addWidget(note)
-            self.opts_lay.addWidget(card)
+        card, lay = section_card(tr("Размер"))
+        raw_scale = inst.scale() if inst is not None else cfg.get("scale", 1.0)
+        if type(raw_scale) not in (int, float) or not (DesktopWidget.SIZES[0] <= raw_scale <= DesktopWidget.SIZES[-1]):
+            raw_scale = 1.0
+        cur = min(DesktopWidget.SIZES, key=lambda k: abs(k - float(raw_scale)))
+        seg = Segmented([(str(k), f"{k * 100:.0f}") for k in DesktopWidget.SIZES], str(cur))
+        seg.changed.connect(lambda v, c=cls: self.set_widget_scale(c, float(v)))
+        lay.addWidget(seg)
+        note = QLabel(tr("в процентах · на виджете: Ctrl + колесо мыши"), objectName="dim")
+        note.setStyleSheet("font-size: 12px;")
+        lay.addWidget(note)
+        self.opts_lay.addWidget(card)
         card, lay = section_card(tr("Стекло"))
         cur = cfg.get("theme", config.section("app").get("theme", "auto"))
         seg = Segmented([("auto", tr("Авто")), ("light", tr("Светлое")), ("dark", tr("Тёмное"))],
@@ -3154,8 +3187,7 @@ class Catalog(DesktopWidget):
             hints.append(tr("Двойной клик — открыть то, что показывает"))
         if cls.swiping is not DesktopWidget.swiping:
             hints.append(tr("Свайп вбок — листать"))
-        if inst is not None and inst.resizable():
-            hints.append(tr("Ctrl + колесо мыши — размер"))
+        hints.append(tr("Ctrl + колесо мыши — размер"))
         acc = QColor(skins.ACCENT).lighter(130).name()
         for h in hints:
             lab = QLabel(f"<span style='color:{acc}'>●</span>&nbsp; {h}", wordWrap=True)
@@ -3196,6 +3228,23 @@ class Catalog(DesktopWidget):
         self._set_key = self._gal_state = None
         QTimer.singleShot(300, self.gallery_sync)
         QTimer.singleShot(300, self.refresh_previews)
+
+    def open_widget_settings(self, key):
+        """Open the unified Settings Hub directly focused on a specific widget."""
+        cls = next((c for c in widgets.ALL if c.key == key), None)
+        self.open()
+        self.show_section("widgets")
+        if cls is not None:
+            self.pick(cls)
+            self.scroll_to_pick()
+
+    def set_widget_scale(self, cls, k):
+        inst = self.instances.get(cls.key)
+        if inst is not None:
+            inst.set_scale(k)
+        else:
+            config.section(cls.key)["scale"] = k
+            config.save()
 
     def set_widget_shape(self, cls, name):
         inst = self.instances.get(cls.key)
@@ -3546,6 +3595,22 @@ def set_autostart(on):
     threading.Thread(target=_logon_task, args=(on,), daemon=True).start()
 
 
+def startup_state():
+    """Return (widgets_startup_enabled, island_startup_enabled)."""
+    folder = sections.island_dir()
+    return autostart_enabled(), bool(folder and sections.island_autostart(folder))
+
+
+def set_startup_components(widgets=None, island=None):
+    """Enable or disable Windows startup independently for Widgets and Dynamic Island (never opens settings on boot)."""
+    if widgets is not None:
+        set_autostart(bool(widgets))
+    if island is not None:
+        folder = sections.island_dir()
+        if folder:
+            sections.set_island_autostart(folder, bool(island))
+
+
 TASK_NAME = "LiquidDesktopScoob Widgets"
 
 
@@ -3698,7 +3763,7 @@ def main():
         return
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
     app = QApplication(sys.argv)
-    app.setApplicationDisplayName(tr("Виджеты"))
+    app.setApplicationDisplayName("Liquid Desktop Scoob")
     app.setWindowIcon(make_icon())
     if "--restart" in sys.argv:  # перезапуск (смена языка): подождать, пока прошлая копия закроется
         for _ in range(50):
@@ -3791,7 +3856,7 @@ def main():
 
     # погода для пилюли острова: виджет «Погода» на столе обновляет её сам, без него — раз в 15 минут здесь
     def weather_for_island():
-        if config.section("weather").get("city") and not any(w.key == "weather" for w in activity.widgets()):
+        if not any(w.key == "weather" for w in activity.widgets()):
             sections.update_snapshot()
     weather_timer = QTimer(app, interval=15 * 60 * 1000, timeout=weather_for_island)
     weather_timer.start()
@@ -3800,21 +3865,24 @@ def main():
         QTimer.singleShot(1500, lambda: catalog.set_editing(True))  # перезапуск в режиме «Двигать»
 
     tray = QSystemTrayIcon(make_icon(), app)
-    tray.setToolTip(tr("Виджеты"))
-    menu = QMenu()
+    tray.setToolTip("Liquid Desktop Scoob")
+    menu = core.make_menu(dark=bool(catalog.dark))
     menu.addAction(tr("Открыть"), catalog.open)
+    menu.addAction(tr("Динамический остров") + "…", lambda: (catalog.open(), catalog.show_section("island")))
+    menu.addSeparator()
     core.skin_menu(menu)
     layouts_sub = menu.addMenu(tr("Раскладки"))
     layouts_sub.aboutToShow.connect(lambda: catalog.populate_layouts_menu(layouts_sub))
     zen_act = menu.addAction(tr("Скрыть все виджеты"), catalog.toggle_zen)
     def _sync_zen():
+        menu.setStyleSheet(core.menu_style(bool(catalog.dark)))
         zen_act.setText(tr("Вернуть виджеты") if catalog.zen_active() else tr("Скрыть все виджеты"))
         zen_act.setEnabled(bool(catalog.instances) or catalog.zen_active())
     menu.aboutToShow.connect(_sync_zen)
     menu.addAction(tr("Обновить виджеты"), catalog.refresh_widgets)
-    menu.addAction(tr("Сообщить об ошибке"), lambda: bugreport.report_zip(tray))
-    menu.addAction(tr("Сообщить на GitHub"), bugreport.report)
-    menu.addAction(tr("Поддержать автора"), bugreport.support)
+    menu.addSeparator()
+    menu.addAction(tr("Сообщить о баге"), bugreport.report)
+    menu.addAction(tr("Сохранить диагностику (ZIP)"), lambda: bugreport.report_zip(tray))
     sep = menu.addSeparator()
     menu.addAction(tr("Выход"), catalog.quit)
     tray.setContextMenu(menu)
@@ -3830,8 +3898,8 @@ def main():
     catalog.updater = updater.Updater(tray, menu, sep, catalog.quit, catalog.update_btn)
 
     def on_game(playing):
-        tray.setToolTip(tr("Виджеты — игровой режим: всё на паузе")
-                        if playing and config.section("app").get("game_pause", True) else tr("Виджеты"))
+        tray.setToolTip("Liquid Desktop Scoob — " + tr("игровой режим: всё на паузе")
+                        if playing and config.section("app").get("game_pause", True) else "Liquid Desktop Scoob")
         print("игра на весь экран:",
               f"началась ({glass.foreground_class()})" if playing else "закончилась", flush=True)
     activity.on_game = on_game

@@ -11,7 +11,7 @@ from core import SHADOW, DesktopWidget, config, grid, grid_rows, open_uri
 from widgets.tz import ZONES
 
 CITIES = ZONES  # тот же список, что у часов (widgets/tz.py)
-DEFAULT = ["Москва", "Лондон", "Нью-Йорк", "Токио"]  # в настройках города хранятся по-русски, на экране — tr()
+DEFAULT = ["Нью-Йорк", "Лондон", "Токио", "Сингапур"]  # международные центры; в настройках хранятся ключами, на экране — tr()
 MAX = 5
 ROW = 44
 TILE = 60  # высота плитки в виде «Плитки» (4 города — ровно 2×1 ячейки сетки)

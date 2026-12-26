@@ -48,6 +48,7 @@ def island_dir():
 ISLAND_SERVER = "LiquidDesktopScoob-Island"  # окно-сервер острова (его main.py)
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "LiquidDesktopScoobIsland"
+ISLAND_TASK_NAME = "LiquidDesktopScoob Island"
 
 
 def island_running():
@@ -57,6 +58,8 @@ def island_running():
 
 def island_autostart(folder):
     """Остров запускается с Windows (запись Run ведёт в эту папку острова)."""
+    if not folder:
+        return False
     import winreg
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
@@ -66,15 +69,55 @@ def island_autostart(folder):
     return os.path.normcase(os.path.join(folder, "main.py")) in os.path.normcase(cmd)
 
 
-def set_island_program(folder, on):
-    """«Динамический остров» вкл/выкл целиком. Выкл — закрыть, снять автозапуск, сторож виджетов его не поднимает
-    (файл stopped). Вкл — автозапуск обратно и запустить. Остаются только виджеты — или всё вместе."""
+def _island_logon_task(folder, on):
+    """Create or remove Dynamic Island logon Scheduled Task so startup works reliably even without Widgets."""
     import subprocess
     import sys
+    import tempfile
+    from xml.sax.saxutils import escape
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        if not on:
+            for tn in (ISLAND_TASK_NAME, RUN_NAME):
+                subprocess.run(["schtasks", "/Delete", "/TN", tn, "/F"], capture_output=True, timeout=15,
+                               creationflags=flags)
+            return
+        user = escape(f"{os.environ.get('USERDOMAIN', '')}\\{os.environ.get('USERNAME', '')}".lstrip("\\"))
+        pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        if not os.path.isfile(pyw):
+            pyw = sys.executable
+        main_py = os.path.join(folder, "main.py")
+        xml = f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Liquid Desktop Scoob: Dynamic Island at sign-in</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType>
+    <RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority><Enabled>true</Enabled></Settings>
+  <Actions Context="Author"><Exec><Command>{escape(pyw)}</Command><Arguments>"{escape(main_py)}"</Arguments>
+    <WorkingDirectory>{escape(folder)}</WorkingDirectory></Exec></Actions>
+</Task>"""
+        path = os.path.join(tempfile.gettempdir(), "liquid_desktop_scoob_island_task.xml")
+        with open(path, "w", encoding="utf-16") as f:
+            f.write(xml)
+        subprocess.run(["schtasks", "/Create", "/TN", ISLAND_TASK_NAME, "/XML", path, "/F"], capture_output=True,
+                       timeout=15, creationflags=flags)
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def set_island_autostart(folder, on):
+    """Toggle Dynamic Island Windows startup (Run key + Scheduled Task) without opening settings on boot."""
+    if not folder:
+        return
+    import sys
     import winreg
-    from PySide6.QtCore import QProcess
-    from PySide6.QtNetwork import QLocalSocket
-    stopped = os.path.join(folder, "stopped")
     main_py = os.path.join(folder, "main.py")
     pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
     if not os.path.isfile(pyw):
@@ -84,11 +127,23 @@ def set_island_program(folder, on):
             winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, f'"{pyw}" "{main_py}"')
         elif island_autostart(folder):  # чужую запись (другая копия острова) не трогаем
             winreg.DeleteValue(k, RUN_NAME)
-    try:  # подстраховка автозапуска — задача Планировщика (есть не у всех): включить/выключить вместе
-        subprocess.run(["schtasks", "/Change", "/TN", RUN_NAME, "/ENABLE" if on else "/DISABLE"],
-                       capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
-    except (OSError, subprocess.SubprocessError):
-        pass
+    if on:
+        try:
+            os.remove(os.path.join(folder, "stopped"))
+        except OSError:
+            pass
+    threading.Thread(target=_island_logon_task, args=(folder, bool(on)), daemon=True).start()
+
+
+def set_island_program(folder, on):
+    """Start or stop Dynamic Island live process (startup with Windows is controlled in Settings)."""
+    import sys
+    from PySide6.QtCore import QProcess
+    stopped = os.path.join(folder, "stopped")
+    main_py = os.path.join(folder, "main.py")
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if not os.path.isfile(pyw):
+        pyw = sys.executable
     if on:
         try:
             os.remove(stopped)
@@ -166,6 +221,9 @@ def section_card(title, sub=None):
     return card, grid
 
 
+SHOW_DEFAULTS = {"hoversage_drop": False, "quota_alerts": False}
+
+
 class IslandPage(QWidget):
     """Всё, что было в окне настроек острова: вид, стекло, что показывать."""
 
@@ -192,8 +250,7 @@ class IslandPage(QWidget):
         self.program_note.setStyleSheet("font-size: 12px;")
         self.program_until = 0.0  # пока остров запускается/закрывается — переключатель не дёргаем по опросу
         row = self.add_row(grid, row, tr("Динамический остров"), self.program,
-                           tr("Выкл — остров закрывается и больше не запускается с Windows: остаются только виджеты.\n"
-                              "Вкл — запускается сейчас и снова с Windows."), self.program_note)
+                           tr("Выкл — закрыть остров сейчас. Вкл — запустить остров сейчас.\nАвтозапуск с Windows настраивается в разделе «Настройки»."), self.program_note)
         self.enabled = Switch()
         self.enabled.toggled.connect(lambda on: self.put("enabled", bool(on)))
         row = self.add_row(grid, row, tr("Показывать остров"), self.enabled,
@@ -385,7 +442,7 @@ class IslandPage(QWidget):
                 value.setText(f"{int(look[key])}{unit}")
             self.theme.set_quiet(look["theme"])
             for key, sw in self.shows.items():
-                sw.set_quiet(data.get(key, True))
+                sw.set_quiet(data.get(key, SHOW_DEFAULTS.get(key, True)))
             self.line.set_quiet(bool(data.get("line", False)))
         finally:
             self.quiet = False
@@ -417,14 +474,13 @@ class IslandPage(QWidget):
         self.cfg.set(key, value)
 
     def load_program(self):
-        """Остров работает или запустится с Windows — переключатель «Динамический остров» включён."""
+        """Остров работает сейчас — переключатель «Динамический остров» включён."""
         if time.monotonic() < self.program_until:
             return
         running = island_running()
-        on = running or (island_autostart(self.folder) and not os.path.exists(os.path.join(self.folder, "stopped")))
-        self.program.set_quiet(on)
-        self.program_note.setText("" if on == running else tr("запустится с Windows") if on else "")
-        set_active(self.enabled, on)
+        self.program.set_quiet(running)
+        self.program_note.setText("" if running else (tr("запустится с Windows") if island_autostart(self.folder) else ""))
+        set_active(self.enabled, running)
 
     def set_program(self, on):
         if self.quiet:
@@ -534,9 +590,13 @@ class WeatherPage(QWidget):
         find = PillButton(tr("Найти"))
         find.setToolTip(tr("Искать место по названию"))
         find.clicked.connect(self.search)
+        self.detect_btn = PillButton(tr("Определить место"))
+        self.detect_btn.setToolTip(tr("Автоматически определить ваш город по IP"))
+        self.detect_btn.clicked.connect(self.detect_place)
         grid.addWidget(QLabel(tr("Сменить")), 1, 0)
         grid.addWidget(self.query, 1, 1)
         grid.addWidget(find, 1, 2, Qt.AlignLeft)
+        grid.addWidget(self.detect_btn, 1, 3, Qt.AlignLeft)
         self.status = QLabel("", objectName="dim")
         self.status.setStyleSheet("font-size: 12px;")
         grid.addWidget(self.status, 2, 1, 1, 3)
@@ -571,7 +631,7 @@ class WeatherPage(QWidget):
             with open(self.W.NOW_FILE, encoding="utf-8") as f:
                 snap = json.load(f)
             if time.time() - snap.get("updated", 0) < 2 * 3600 and snap.get("city") == cfg.get("city"):
-                city += f"  ·  {snap['temp']:+d}°, {snap.get('text', '')}"
+                city += f"  ·  {self.W.fmt_temp(snap['temp'])}, {snap.get('text', '')}"
         except (OSError, ValueError, KeyError, TypeError):
             pass
         self.now.setText(city)
@@ -583,6 +643,21 @@ class WeatherPage(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self.load()
+
+    def detect_place(self):
+        self.status.setText(tr("Определяю место…"))
+        self.detect_btn.setEnabled(False)
+
+        def on_done(place):
+            self.detect_btn.setEnabled(True)
+            if place:
+                self.status.setText(tr("{} — обновляю погоду…").format(place["city"]))
+                self.refresh_all()
+                self.load()
+            else:
+                self.status.setText(tr("Не удалось определить место — введи город вручную"))
+
+        self.W.detect_and_apply(on_done)
 
     def search(self):
         text = self.query.text().strip()

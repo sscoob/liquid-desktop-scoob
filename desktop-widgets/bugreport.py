@@ -13,7 +13,6 @@ from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices
 
 REPO = "sscoob/liquid-desktop-scoob"
-BOOSTY = "https://boosty.to/liquiddesktop"  # «Поддержать автора»
 HERE = os.path.dirname(os.path.abspath(__file__))
 PARENT = os.path.dirname(HERE)
 MAX_URL = 7500          # длиннее GitHub и браузеры обрезают
@@ -27,9 +26,9 @@ LOGS = [("widgets", os.path.join(HERE, "widgets.log")),
 def version():
     try:
         with open(os.path.join(PARENT, "version.json"), encoding="utf-8-sig") as f:
-            return "0.3.0 build " + str(json.load(f)["build"])
+            return "0.4.0 build " + str(json.load(f)["build"])
     except (OSError, ValueError, KeyError, TypeError):
-        return "0.3.0 from source"
+        return "0.4.0 from source"
 
 
 def windows():
@@ -129,13 +128,8 @@ def chat_text(limit=1200):
     return text
 
 
-def support():
-    """«Поддержать автора»: открыть страницу проекта на Boosty в браузере."""
-    QDesktopServices.openUrl(QUrl(BOOSTY))
-
-
 def open_issue():
-    QDesktopServices.openUrl(QUrl(f"https://github.com/{REPO}/issues/new"))
+    report()
 
 
 # ---- «Сообщить об ошибке» одним кликом: архив на рабочий стол ----

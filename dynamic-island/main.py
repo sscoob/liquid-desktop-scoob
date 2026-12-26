@@ -44,6 +44,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 SERVER = "LiquidDesktopScoob-Island"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "LiquidDesktopScoobIsland"
+TASK_NAME = "LiquidDesktopScoob Island"
 STOPPED = os.path.join(ROOT, "stopped")  # остров закрыли через «Выход» — виджеты его не поднимают
 
 
@@ -81,22 +82,61 @@ def autostart_enabled():
         return False
 
 
+def _logon_task(on):
+    """Create or delete a per-user logon Scheduled Task for Dynamic Island (same reliable pattern as Widgets)."""
+    import tempfile
+    from xml.sax.saxutils import escape
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        if not on:
+            for tn in (TASK_NAME, RUN_NAME):
+                subprocess.run(["schtasks", "/Delete", "/TN", tn, "/F"], capture_output=True, timeout=15,
+                               creationflags=flags)
+            return
+        user = escape(f"{os.environ.get('USERDOMAIN', '')}\\{os.environ.get('USERNAME', '')}".lstrip("\\"))
+        pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        if not os.path.isfile(pyw):
+            pyw = sys.executable
+        main_py = os.path.join(ROOT, "main.py")
+        xml = f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Liquid Desktop Scoob: Dynamic Island at sign-in</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType>
+    <RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority><Enabled>true</Enabled></Settings>
+  <Actions Context="Author"><Exec><Command>{escape(pyw)}</Command><Arguments>"{escape(main_py)}"</Arguments>
+    <WorkingDirectory>{escape(ROOT)}</WorkingDirectory></Exec></Actions>
+</Task>"""
+        path = os.path.join(tempfile.gettempdir(), "liquid_desktop_scoob_island_task.xml")
+        with open(path, "w", encoding="utf-16") as f:
+            f.write(xml)
+        subprocess.run(["schtasks", "/Create", "/TN", TASK_NAME, "/XML", path, "/F"], capture_output=True,
+                       timeout=15, creationflags=flags)
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def set_autostart(on):
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if on:
             pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+            if not os.path.isfile(pyw):
+                pyw = sys.executable
             winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, f'"{pyw}" "{os.path.join(ROOT, "main.py")}"')
         else:
             try:
                 winreg.DeleteValue(k, RUN_NAME)
             except OSError:
                 pass
-    # подстраховка — задача Планировщика «при входе» (Windows иногда пропускает запись Run): включить/выключить вместе
-    try:
-        subprocess.run(["schtasks", "/Change", "/TN", RUN_NAME, "/ENABLE" if on else "/DISABLE"],
-                       capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
-    except (OSError, subprocess.SubprocessError):
-        pass
+    import threading
+    threading.Thread(target=_logon_task, args=(bool(on),), daemon=True).start()
 
 
 _INSTANCE = None
@@ -212,8 +252,9 @@ def main():
         set_autostart(True)  # обновить путь, если папку переносили
 
     tray = QSystemTrayIcon(make_icon(), app)
-    tray.setToolTip(tr("Динамический остров"))
-    menu = QMenu()
+    tray.setToolTip(tr("Динамический остров") + " · Liquid Desktop Scoob")
+    from island import _make_menu
+    menu = _make_menu(island.is_dark)
     menu.addAction(tr("Настройки…"), island.open_settings)
     on = QAction(tr("Остров включён"), menu, checkable=True, checked=settings.get("enabled", True))
     on.toggled.connect(island.set_enabled)
@@ -226,8 +267,16 @@ def main():
     menu.addAction(auto)
     menu.addSeparator()
     menu.addAction(tr("Выход"), quit_by_user)
-    menu.aboutToShow.connect(lambda: on.setChecked(settings.get("enabled", True)))  # могли выключить правым кликом
+    def _sync_menu():
+        from island import _menu_style
+        menu.setStyleSheet(_menu_style(island.is_dark))
+        on.setChecked(settings.get("enabled", True))
+        auto.blockSignals(True)
+        auto.setChecked(autostart_enabled())
+        auto.blockSignals(False)
+    menu.aboutToShow.connect(_sync_menu)
     tray.setContextMenu(menu)
+    tray.activated.connect(lambda reason: island.open_settings() if reason == QSystemTrayIcon.Trigger else None)
     tray.show()
     import ctypes
     ctypes.windll.kernel32.GetTickCount64.restype = ctypes.c_ulonglong

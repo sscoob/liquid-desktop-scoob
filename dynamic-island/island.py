@@ -28,6 +28,31 @@ from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetricsF, QImage, QLinea
                            QRadialGradient)
 from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
+
+def _menu_style(dark=True):
+    acc = QColor(skins.ACCENT)
+    acc_bg = f"rgba({acc.red()}, {acc.green()}, {acc.blue()}, {195 if dark else 220})"
+    acc_fg = "#0b0b0e" if (0.299 * acc.red() + 0.587 * acc.green() + 0.114 * acc.blue()) > 152 else "#ffffff"
+    if dark:
+        bg, fg, dim, border, sep = "#1b1c22", "#f2f3f7", "#858894", "#353744", "#2e303b"
+    else:
+        bg, fg, dim, border, sep = "#f7f8fc", "#15161c", "#747887", "#d3d7e2", "#e2e5ee"
+    return (
+        f"QMenu {{ background-color: {bg}; color: {fg}; border: 1px solid {border}; padding: 6px 4px; font-size: 13px; }}"
+        f"QMenu::item {{ padding: 6px 26px 6px 26px; border-radius: 6px; margin: 1px 4px; background: transparent; }}"
+        f"QMenu::item:selected {{ background-color: {acc_bg}; color: {acc_fg}; }}"
+        f"QMenu::item:disabled {{ color: {dim}; background: transparent; }}"
+        f"QMenu::separator {{ height: 1px; background: {sep}; margin: 5px 10px; }}"
+        f"QMenu::indicator {{ width: 14px; height: 14px; left: 8px; }}"
+    )
+
+
+def _make_menu(dark=True):
+    menu = QMenu()
+    menu.setAttribute(Qt.WA_TranslucentBackground, False)
+    menu.setStyleSheet(_menu_style(dark))
+    return menu
+
 import agents as ag
 from bridge import SERVER as WIDGETS_SERVER
 import hangup
@@ -358,6 +383,10 @@ class Island(QWidget):
             self.toggle()
             return True, 0
         return False, 0
+
+    @property
+    def is_dark(self):
+        return bool(DARK)
 
     def open_settings(self):
         """Настройки острова — в общем окне виджетов, раздел «Остров» (своего окна у острова больше нет).
@@ -761,9 +790,9 @@ class Island(QWidget):
             self.show_toast("layout", 1.4, code=code, name=name)
 
     def check_hoversage(self):
-        """Live Hoversage summary + one-shot low-quota / rate-limit alert toast."""
-        want_drop = bool(settings.get("hoversage_drop", True))
-        want_alert = bool(settings.get("quota_alerts", True))
+        """Live Hoversage summary + one-shot low-quota / rate-limit alert toast (opt-in)."""
+        want_drop = bool(settings.get("hoversage_drop", False))
+        want_alert = bool(settings.get("quota_alerts", False))
         if not want_drop and not want_alert:
             self.hs_summary = None
             return
@@ -997,7 +1026,7 @@ class Island(QWidget):
         # открыт; закрыли плеер (Spotify, вкладку YouTube Music) — уходит сама
         if m and not m.get("playing"):
             items.append((7, "music", "pause"))
-        if settings.get("hoversage_drop", True) and self.hs_summary and self.hs_summary.get("live_count", 0) > 0:
+        if settings.get("hoversage_drop", False) and self.hs_summary and self.hs_summary.get("live_count", 0) > 0:
             items.append((7.8, "hoversage", "on"))
         if not call and (priv.get("mic") or priv.get("cam")):
             items.append((8, "privacy", "cam" if priv.get("cam") else "mic"))
@@ -1529,8 +1558,8 @@ class Island(QWidget):
         if event.button() == Qt.LeftButton:
             self.swipe_from = pos  # вдруг это смах вверх (см. mouseMoveEvent)
         if event.button() == Qt.RightButton:
-            menu = QMenu()
-            if self.hs_summary and self.hs_summary.get("live_count", 0) > 0:
+            menu = _make_menu(bool(DARK))
+            if settings.get("hoversage_drop", False) and self.hs_summary and self.hs_summary.get("live_count", 0) > 0:
                 menu.addAction(tr("AI-лимиты (Hoversage)"), lambda: (self.peek("hoversage", 8), self.poll()))
             menu.addAction(tr("Настройки…"), self.open_settings)
             line = bool(settings.get("line", False))

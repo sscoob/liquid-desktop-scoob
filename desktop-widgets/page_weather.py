@@ -374,9 +374,9 @@ class WeatherPane(WeatherPage):
     def __init__(self, Switch, Segmented, PillButton):
         super().__init__(Switch, Segmented, PillButton)
         W = self.W
-        # готовые контролы старого раздела: поле, «Найти», строка состояния; старые карточки — убрать
+        # готовые контролы старого раздела: поле, «Найти», «Определить место», строка состояния; старые карточки — убрать
         find = self.findChildren(PillButton)[0]
-        keep = (self.query, find, self.status, self.now)
+        keep = (self.query, find, self.detect_btn, self.status, self.now)
         for w in keep:
             w.setParent(None)
         QWidget().setLayout(self.layout())  # старые карточки (и тумблеры источников) уходят вместе с ней
@@ -402,6 +402,8 @@ class WeatherPane(WeatherPage):
         row.addWidget(self.query, 1)
         row.addWidget(find)
         left.addLayout(row)
+        self.detect_btn.setFixedHeight(34)
+        left.addWidget(self.detect_btn)
         self.status.setWordWrap(True)
         self.status.setStyleSheet("font-size: 12px; padding: 0 4px;")
         left.addWidget(self.status)

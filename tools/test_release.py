@@ -265,6 +265,7 @@ def check_widgets(catalog):
     check_hoversage(hs_w, providers)
     check_v020_widgets(catalog)
     check_v030_widgets(catalog)
+    check_v040_widgets(catalog)
     check_media_rims()
     check_bitmap()
     check_counter_config()
@@ -428,6 +429,106 @@ def check_v030_widgets(catalog):
             finally:
                 p.end()
     scene.deleteLater()
+
+
+def check_v040_widgets(catalog):
+    import core
+    import main
+    import sections
+    import skins
+    import widgets
+    from lang import tr
+    from widgets import air as air_mod, sun as sun_mod, tz as tz_mod, weather as wx_mod, worldclock as wc_mod
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QAbstractButton, QLabel
+
+    # 1. Unified app branding, no Support the author button, standardized fill_options.
+    assert catalog.windowTitle() == "Liquid Desktop Scoob"
+    for btn in catalog.findChildren(QAbstractButton):
+        assert tr("Поддержать автора") not in (getattr(btn, "label", "") or btn.text())
+    # Every widget gets Size and Glass controls in fill_options even before spawning.
+    catalog.fill_options(widgets.SystemWidget, None)
+    opt_labels = [lab.text() for lab in catalog.opts_lay.parentWidget().findChildren(QLabel)]
+    assert tr("Вид") in opt_labels and tr("Размер") in opt_labels and tr("Стекло") in opt_labels
+    # Skin naming parity (no duplicate "Frost") and menu naming parity (Shape != Workspaces).
+    skin_names = [s["name"] for s in skins.SKINS.values()]
+    assert len(skin_names) == len(set(skin_names)), skin_names
+    assert tr("Вид") != tr("Раскладки")
+
+    # 2. Standardized right-click menu + opaque QMenu + sizing on System, Clock, Weather, Notes, Todo, Sun.
+    for cls in (widgets.SystemWidget, widgets.ProcessesWidget, widgets.ClockWidget,
+                widgets.WeatherWidget, widgets.NotesWidget, widgets.TodoWidget, widgets.SunWidget):
+        w = cls()
+        w.dark = True
+        menu = w.build_context_menu()
+        assert not menu.testAttribute(Qt.WA_TranslucentBackground)
+        assert "background-color:" in menu.styleSheet()
+        titles = [a.text() for a in menu.actions() if not a.isSeparator()]
+        for required in (tr("Размер"), tr("Стекло"), tr("Тема"), tr("Раскладки"), tr("Настройки…"), tr("Скрыть")):
+            assert required in titles, (cls.key, required, titles)
+        if len(getattr(cls, "SHAPES", {}) or {}) >= 2:
+            assert tr("Вид") in titles, (cls.key, titles)
+        if cls in (widgets.WeatherWidget, widgets.SunWidget):
+            assert tr("Город или село…") in titles and tr("Определить место") in titles, (cls.key, titles)
+        assert w.resizable() and w.base is not None
+        base_w, base_h = w.base
+        w.set_scale(0.75)
+        assert abs(w.width() - round(base_w * 0.75)) <= 2 and abs(w.height() - round(base_h * 0.75)) <= 2
+        w.set_scale(1.3)
+        assert abs(w.width() - round(base_w * 1.3)) <= 2
+        w.set_scale(1.0)
+        if cls is widgets.SystemWidget:
+            w.set_shape("compact")
+            assert set(w.visible_rows().keys()) == {tr("ЦП"), tr("Память")}
+            w.set_shape("full")
+        elif cls is widgets.WeatherWidget:
+            w.set_shape("compact")
+            assert w.details_box.isHidden()
+            w.set_shape("full")
+            assert not w.details_box.isHidden()
+        assert not w.grab().isNull()
+        menu.deleteLater()
+        w.close()
+        w.deleteLater()
+
+    # 3. Location auto-detection (no hardcoded Moscow) & neutral world clock defaults.
+    assert "Москва" not in wc_mod.DEFAULT and "Манила" in tz_mod.ZONES
+    wx_mod._GEO_CACHE["at"] = 0.0
+    wx_mod._GEO_CACHE["place"] = None
+    with patch.object(wx_mod, "get_json", side_effect=[
+        OSError("timeout"),
+        {"success": True, "city": "Cebu City", "latitude": 10.3157, "longitude": 123.8854,
+         "region": "Central Visayas", "country": "Philippines"},
+    ]):
+        det = wx_mod.detect_location(force=True)
+        assert det and det["city"] == "Cebu City" and abs(det["lat"] - 10.3157) < 1e-4
+    with patch.object(wx_mod, "get_json", side_effect=OSError("offline")):
+        wx_mod._GEO_CACHE["at"] = 0.0
+        wx_mod._GEO_CACHE["place"] = None
+        assert wx_mod.resolve_place({}) is None
+        err_sun = sun_mod.fetch_sun({})
+        assert "error" in err_sun and "Москва" not in str(err_sun) and "Moscow" not in str(err_sun)
+
+    # 4. Dynamic Island Hoversage defaults are OFF in Settings Hub too.
+    assert sections.SHOW_DEFAULTS["hoversage_drop"] is False
+    assert sections.SHOW_DEFAULTS["quota_alerts"] is False
+
+    # 5. Unified startup controls: both / widgets-only / island-only / neither (mocked, never touches host startup).
+    state = {"w": False, "i": False}
+    with patch.object(main, "autostart_enabled", side_effect=lambda: state["w"]), \
+            patch.object(main, "set_autostart", side_effect=lambda on: state.__setitem__("w", bool(on))), \
+            patch.object(sections, "island_dir", return_value="fake_island"), \
+            patch.object(sections, "island_autostart", side_effect=lambda f: state["i"]), \
+            patch.object(sections, "set_island_autostart", side_effect=lambda f, on: state.__setitem__("i", bool(on))):
+        catalog.set_startup_both(True)
+        assert state == {"w": True, "i": True} and catalog.autostart_both.isChecked()
+        catalog.set_startup_island(False)
+        assert state == {"w": True, "i": False} and not catalog.autostart_both.isChecked() and catalog.autostart_widgets.isChecked()
+        catalog.set_startup_widgets(False)
+        catalog.set_startup_island(True)
+        assert state == {"w": False, "i": True} and not catalog.autostart_both.isChecked() and catalog.autostart_island.isChecked()
+        catalog.set_startup_both(False)
+        assert state == {"w": False, "i": False} and not catalog.autostart_both.isChecked()
 
 
 def check_hoversage(w, providers):
@@ -824,20 +925,30 @@ def check_cluster(w):
                  "remaining": True, "status": "connected"},
             ],
         }
-        w.hs_summary = sample_hs
-        assert settle(["clock", "hoversage"], True, False).save("cluster-hoversage.png")
-        assert not w.bubble_rect.isEmpty()
-        QTest.mouseClick(w, Qt.LeftButton, pos=w.bubble_rect.center().toPoint())
-        assert w.peek_kind == "hoversage" and w.swap[2] == "hoversage"
-        w.peek_until, w.peek_kind, w.swap = 0, None, None
-        assert settle(["hoversage", "clock"], False, True).save("island-hoversage-card.png")
-        assert "hs_open" in w.buttons
+        # Dynamic Island Hoversage drop and quota alerts are opt-in (OFF by default).
+        w.hs_summary = None
         w.hs_seeded = True
         w.hs_alerts_seen = set()
+        w.toast = None
         with patch.object(di.widgets, "hoversage_summary", return_value=sample_hs):
             w.check_hoversage()
-        assert w.toast and w.toast["kind"] == "quota"
-        assert settle(["toast", "clock"], False, False).save("island-quota-toast.png")
+        assert w.hs_summary is None and w.toast is None
+        # When opted in, Hoversage drop, click-to-expand HUD, and low-quota alert toast work cleanly.
+        with patch.dict(di.settings.data, hoversage_drop=True, quota_alerts=True):
+            w.hs_summary = sample_hs
+            assert settle(["clock", "hoversage"], True, False).save("cluster-hoversage.png")
+            assert not w.bubble_rect.isEmpty()
+            QTest.mouseClick(w, Qt.LeftButton, pos=w.bubble_rect.center().toPoint())
+            assert w.peek_kind == "hoversage" and w.swap[2] == "hoversage"
+            w.peek_until, w.peek_kind, w.swap = 0, None, None
+            assert settle(["hoversage", "clock"], False, True).save("island-hoversage-card.png")
+            assert "hs_open" in w.buttons
+            w.hs_seeded = True
+            w.hs_alerts_seen = set()
+            with patch.object(di.widgets, "hoversage_summary", return_value=sample_hs):
+                w.check_hoversage()
+            assert w.toast and w.toast["kind"] == "quota"
+            assert settle(["toast", "clock"], False, False).save("island-quota-toast.png")
         w.toast = None
         w.hs_summary = None
         # Expanded clock keeps sleek horizontal geometry with weather pill centered cleanly.
@@ -886,11 +997,17 @@ def check_release():
         assert f'ValueName: "LiquidDesktopScoob{item}"' in installer
         assert f"DropRun('LiquidDesktopScoob{item}')" in installer
     assert "Programs\\LiquidDesktopScoob" in installer
+    assert 'Name: "{userprograms}\\Liquid Desktop Scoob"' in installer
+    assert 'Name: "{userprograms}\\Liquid Desktop Scoob\\{cm:Island}"' not in installer
     assert repo in bugreport.build_url()
+    assert not hasattr(bugreport, "support")
     import applog
-    assert "0.3.0" in bugreport.version() and applog._version(str(Path.cwd())).startswith("0.3.0 ")
-    assert "AppVersion=0.3.0 " in installer and "AppVerName=Liquid Desktop Scoob 0.3.0" in installer
-    assert "version-0.3.0-" in (ROOT / "README.md").read_text("utf-8")
+    assert "0.4.0" in bugreport.version() and applog._version(str(Path.cwd())).startswith("0.4.0 ")
+    assert "AppVersion=0.4.0 " in installer and "AppVerName=Liquid Desktop Scoob 0.4.0" in installer
+    assert '"version":"0.4.0"' in (ROOT / "tools/make_portable.ps1").read_text("utf-8")
+    assert "version-0.4.0-" in (ROOT / "README.md").read_text("utf-8")
+    for shared in ("applog.py", "skins.py", "lang.py", "ipc.py", "lang_en.json", "lang_es.json", "lang_uk.json"):
+        assert (ROOT / WIDGETS / shared).read_bytes() == (ROOT / ISLAND / shared).read_bytes(), f"out of sync: {shared}"
     assert mods.check_entry(json.loads((ROOT / "mods/index.json").read_text("utf-8"))["mods"][0])
     for source in (repo, "Hirtou/liquid-desktop"):
         client = Mock(build="20261220.0100")

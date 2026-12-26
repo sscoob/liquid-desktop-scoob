@@ -5,7 +5,6 @@ import time
 import psutil
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter
-from PySide6.QtWidgets import QWidget
 
 from core import SHADOW, DesktopWidget, activity, grid, grid_rows, open_uri
 from widgets import kit
@@ -26,6 +25,7 @@ class SystemWidget(DesktopWidget):
     key = "system"
     title = tr("Система")
     description = tr("Процессор, память, место на дисках")
+    SHAPES = {"full": (tr("Полный"), None), "compact": (tr("Компактный"), None)}
 
     def __init__(self, **kw):
         super().__init__(**kw)
@@ -40,14 +40,30 @@ class SystemWidget(DesktopWidget):
         self.timer.start()
         self.update_stats()
         QTimer.singleShot(350, self, self.update_stats)
+        self.apply_shape()
+
+    def visible_rows(self):
+        if self.shape() == "compact":
+            return {k: self.rows[k] for k in (tr("ЦП"), tr("Память")) if k in self.rows}
+        return self.rows
+
+    def apply_shape(self):
         self.fit_rows()
 
     def fit_rows(self):
-        """2 ячейки в ширину, высота — по числу строк, целыми ячейками."""
-        need = TOP + len(self.rows) * ROW + 10
+        """2 ячейки в ширину, высота — по числу видимых строк, целыми ячейками (с поддержкой масштаба)."""
+        shown = self.visible_rows()
+        need = TOP + len(shown) * ROW + 10
         w, h = grid(2, 1)[0] + 2 * SHADOW, grid(1, grid_rows(need))[1] + 2 * SHADOW
-        if (self.width(), self.height()) != (w, h):
-            QWidget.setFixedSize(self, w, h)
+        self.setFixedSize(w, h)
+
+    def refresh(self):
+        self.disks_read = 0.0
+        self.update_stats()
+
+    def add_actions(self, menu):
+        menu.addAction(tr("Диспетчер задач"), self.double_click)
+        menu.addAction(tr("Обновить"), self.refresh)
 
     def double_click(self):
         open_uri("taskmgr.exe")  # диспетчер задач
@@ -107,7 +123,8 @@ class SystemWidget(DesktopWidget):
 
     def paintEvent(self, event):
         super().paintEvent(event)  # стекло
-        key = tuple((round(self._shown.get(k, v) * 2), t) for k, (v, t) in self.rows.items())
+        shown = self.visible_rows()
+        key = (self.shape(), tuple((round(self._shown.get(k, v) * 2), t) for k, (v, t) in shown.items()))
         self.paint_layer(key, self._content)
 
     def _content(self, p):
@@ -119,7 +136,7 @@ class SystemWidget(DesktopWidget):
         cw = kit.chip(p, r, label, color, bool(self.dark))
         kit.text(p, QRectF(x, r.top() + 14, w - cw - 6, 22), tr("Система"), fg, 16, "Segoe UI Semibold", elide=True)
         name_w, value_w = 68, 92
-        for i, (name, (percent, value)) in enumerate(self.rows.items()):
+        for i, (name, (percent, value)) in enumerate(self.visible_rows().items()):
             y = r.top() + TOP + i * ROW
             shown = self._shown.get(name, percent)
             col = level(shown)

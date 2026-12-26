@@ -117,6 +117,33 @@ QLabel#bubble {{ background: {bubble}; border: 1px solid {cardline}; border-radi
 """
 
 
+def menu_style(dark=True):
+    """Opaque, high-contrast context menu stylesheet so submenus never bleed through translucent widgets."""
+    acc = QColor(skins.ACCENT)
+    acc_bg = f"rgba({acc.red()}, {acc.green()}, {acc.blue()}, {195 if dark else 220})"
+    acc_fg = "#0b0b0e" if (0.299 * acc.red() + 0.587 * acc.green() + 0.114 * acc.blue()) > 152 else "#ffffff"
+    if dark:
+        bg, fg, dim, border, sep = "#1b1c22", "#f2f3f7", "#858894", "#353744", "#2e303b"
+    else:
+        bg, fg, dim, border, sep = "#f7f8fc", "#15161c", "#747887", "#d3d7e2", "#e2e5ee"
+    return (
+        f"QMenu {{ background-color: {bg}; color: {fg}; border: 1px solid {border}; padding: 6px 4px; font-size: 13px; }}"
+        f"QMenu::item {{ padding: 6px 26px 6px 26px; border-radius: 6px; margin: 1px 4px; background: transparent; }}"
+        f"QMenu::item:selected {{ background-color: {acc_bg}; color: {acc_fg}; }}"
+        f"QMenu::item:disabled {{ color: {dim}; background: transparent; }}"
+        f"QMenu::separator {{ height: 1px; background: {sep}; margin: 5px 10px; }}"
+        f"QMenu::indicator {{ width: 14px; height: 14px; left: 8px; }}"
+    )
+
+
+def make_menu(dark=True):
+    """Create a standalone opaque QMenu (no translucent parent) styled for dark or light mode."""
+    menu = QMenu()
+    menu.setAttribute(Qt.WA_TranslucentBackground, False)
+    menu.setStyleSheet(menu_style(bool(dark)))
+    return menu
+
+
 def chip_width(label):
     """Ширина плашки kit.chip с подписью label."""
     f = QFont("Segoe UI Semibold")
@@ -1007,7 +1034,7 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
     SIZES = (0.75, 0.9, 1.0, 1.15, 1.3, 1.5)
 
     def resizable(self):
-        return self.layout() is None
+        return bool(self.keep_bottom)
 
     def scale(self):
         if getattr(self, "preview", False) or not self.resizable():
@@ -1029,13 +1056,24 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
         return QRect(pos.x() + round(c.x() * k), pos.y() + round(c.y() * k),
                      round(c.width() * k), round(c.height() * k))
 
+    def apply_layout_scale(self):
+        """Hook for QLayout-based widgets to rescale fonts/margins when scale changes."""
+        k = self.scale()
+        sm = round(SHADOW * k)
+        self.setContentsMargins(sm, sm, sm, sm)
+        if getattr(self, "_grid_cols", None):
+            self.fit_grid(self._grid_cols, self._grid_min)
+
     def set_scale(self, k):
         self.cfg["scale"] = k
         config.save()
-        if self.base:
+        if self.layout() is not None:
+            self.apply_layout_scale()
+        elif self.base:
             super().setFixedSize(round(self.base[0] * k), round(self.base[1] * k))
         self.flat_key = None
         self.last_src = None
+        self._chrome_key = None
         self.rebuild()
         if self.pinned:
             self.push()
@@ -1043,17 +1081,25 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
 
     def fit_grid(self, cols=2, min_rows=1):
         """Виджет из готовых подписей (раскладка Qt): ширина — cols ячеек, высота — сколько нужно содержимому,
-        округлённо вверх до целых ячеек (не меньше min_rows). Зовётся сама, когда содержимое меняется."""
+        округлённо вверх до целых ячеек (не меньше min_rows). Учитывает масштаб scale()."""
         self._grid_cols, self._grid_min = cols, min_rows
         lay = self.layout()
         if lay is None:
             return
-        w = grid(cols, 1)[0] + 2 * SHADOW
+        k = self.scale()
+        sm = round(SHADOW * k)
+        if self.contentsMargins().left() != sm:
+            self.setContentsMargins(sm, sm, sm, sm)
+        base_w = grid(cols, 1)[0] + 2 * SHADOW
+        sw = round(base_w * k)
         lay.activate()
-        need = lay.totalHeightForWidth(w) if lay.hasHeightForWidth() else lay.totalSizeHint().height()
-        h = grid(1, max(min_rows, grid_rows(need - 2 * SHADOW)))[1] + 2 * SHADOW
-        if (self.width(), self.height()) != (w, h):
-            QWidget.setFixedSize(self, w, h)
+        need_scaled = lay.totalHeightForWidth(sw) if lay.hasHeightForWidth() else lay.totalSizeHint().height()
+        need_inner = max(0.0, (need_scaled - 2 * sm) / k)
+        base_h = grid(1, max(min_rows, grid_rows(need_inner)))[1] + 2 * SHADOW
+        self.base = (base_w, base_h)
+        sh = round(base_h * k)
+        if (self.width(), self.height()) != (sw, sh):
+            QWidget.setFixedSize(self, sw, sh)
 
     def event(self, e):
         # Reject Alt+F4 before subclass close handlers tear down audio, clipboard or editors.
@@ -2052,8 +2098,12 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
             self._shed_last = None
             self.rebuild()  # пока тащили, стекло обновлялось редко — сейчас свежее на новом месте
 
-    def contextMenuEvent(self, event):
-        menu = QMenu(self)
+    def build_context_menu(self):
+        """Standardized context menu shared across every widget."""
+        menu = make_menu(dark=bool(self.dark))
+        self.add_actions(menu)
+        if menu.actions():
+            menu.addSeparator()
         self.add_shapes(menu)
         if self.resizable() and self.base:
             sizes = menu.addMenu(tr("Размер"))
@@ -2063,19 +2113,26 @@ class DesktopWidget(jelly.JellyMixin, QWidget):
                 a.setChecked(abs(self.scale() - k) < 0.01)
             sizes.addSeparator()
             sizes.addAction(tr("Ctrl + колесо мыши — плавнее")).setEnabled(False)
-        self.add_actions(menu)
-        skin_menu(menu)
-        if activity.copies is not None and hasattr(activity.copies, "populate_layouts_menu"):
-            lay_sub = menu.addMenu(tr("Раскладки"))
-            activity.copies.populate_layouts_menu(lay_sub)
         themes = menu.addMenu(tr("Стекло"))
         for name, text in (("auto", tr("Авто (по обоям)")), ("light", tr("Светлое")), ("dark", tr("Тёмное"))):
             a = themes.addAction(text, lambda n=name: self.set_theme(n))
             a.setCheckable(True)
             a.setChecked(self.glass_theme() == name)
+        menu.addSeparator()
+        skin_menu(menu)
+        if activity.copies is not None and hasattr(activity.copies, "populate_layouts_menu"):
+            lay_sub = menu.addMenu(tr("Раскладки"))
+            activity.copies.populate_layouts_menu(lay_sub)
+        menu.addSeparator()
+        if activity.copies is not None and hasattr(activity.copies, "open_widget_settings"):
+            menu.addAction(tr("Настройки…"), lambda: activity.copies.open_widget_settings(self.copy_of or self.key))
         menu.addAction(tr("Скрыть"), self.hide_by_user)
         if self.copy_of and activity.copies:  # копия фото / гифки — можно убрать совсем
             menu.addAction(tr("Удалить этот виджет"), lambda: activity.copies.remove_copy(self.key))
+        return menu
+
+    def contextMenuEvent(self, event):
+        menu = self.build_context_menu()
         menu.exec(event.globalPos())
 
     def hide_by_user(self):

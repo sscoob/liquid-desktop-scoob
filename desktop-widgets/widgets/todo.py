@@ -13,16 +13,16 @@ class Item(QWidget):
     """Одно дело: галочка и текст, который переносится на следующие строки (у галочки Qt текст в одну строку —
     длинное дело уходило за край виджета, и дочитать его было нельзя). Клик по тексту — тоже ставит галочку."""
 
-    def __init__(self, text, done, on_toggle):
+    def __init__(self, text, done, on_toggle, scale=1.0):
         super().__init__()
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(10)
+        row.setSpacing(max(6, round(10 * scale)))
         self.box = QCheckBox()
         self.box.setChecked(done)
         row.addWidget(self.box, alignment=Qt.AlignTop)
         self.label = QLabel(text, wordWrap=True)
-        self.label.setStyleSheet("font-size: 14px;")
+        self.label.setStyleSheet(f"font-size: {max(10, round(14 * scale))}px;")
         self.label.setTextInteractionFlags(Qt.NoTextInteraction)
         f = self.label.font()
         f.setStrikeOut(done)
@@ -49,13 +49,13 @@ class TodoWidget(DesktopWidget):
         super().__init__(**kw)
         self.cfg.setdefault("items", [{"text": tr("Попить воды"), "done": False},
                                       {"text": tr("Сделать зарядку"), "done": True}])
-        lay = QVBoxLayout(self)
+        self._lay = lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 14, 18, 14)
         lay.setSpacing(6)
-        title = QLabel(tr("Дела"))
-        title.setFixedHeight(22)
-        title.setStyleSheet("font-size: 16px; font-weight: 600;")
-        lay.addWidget(title)  # счётчик — плашкой справа, как у остальных виджетов (set_head_chip)
+        self.head = QLabel(tr("Дела"))
+        self.head.setFixedHeight(22)
+        self.head.setStyleSheet("font-size: 16px; font-weight: 600;")
+        lay.addWidget(self.head)  # счётчик — плашкой справа, как у остальных виджетов (set_head_chip)
         self.list = QVBoxLayout()
         self.list.setSpacing(4)
         lay.addLayout(self.list)
@@ -63,11 +63,22 @@ class TodoWidget(DesktopWidget):
         self.input.returnPressed.connect(self.add_item)
         lay.addWidget(self.input)
         lay.addStretch()  # лишняя высота до целой ячейки — снизу
-        self.rebuild_list()
         self.apply_shape()
 
+    def apply_layout_scale(self):
+        k = self.scale()
+        self._lay.setContentsMargins(round(18 * k), round(14 * k), round(18 * k), round(14 * k))
+        self._lay.setSpacing(max(4, round(6 * k)))
+        self.list.setSpacing(max(2, round(4 * k)))
+        self.head.setFixedHeight(max(16, round(22 * k)))
+        self.head.setStyleSheet(f"font-size: {max(11, round(16 * k))}px; font-weight: 600;")
+        self.input.setStyleSheet(f"font-size: {max(10, round(13 * k))}px; padding: {max(4, round(6 * k))}px {max(6, round(10 * k))}px;")
+        self.rebuild_list()
+        super().apply_layout_scale()
+
     def apply_shape(self):
-        self.fit_grid(self.SHAPES[self.shape()][1])  # ширина 2–4 ячейки, высота — по делам, целыми ячейками
+        self._grid_cols, self._grid_min = self.SHAPES[self.shape()][1], 1
+        self.apply_layout_scale()
 
     def sync_preview(self):
         self.rebuild_list()
@@ -81,13 +92,17 @@ class TodoWidget(DesktopWidget):
             old.hide()
             old.setParent(None)
             old.deleteLater()
+        k = self.scale()
         for i, item in enumerate(self.cfg["items"]):
-            self.list.addWidget(Item(item["text"], item["done"], lambda on, i=i: self.toggle_item(i, on)))
+            self.list.addWidget(Item(item["text"], item["done"], lambda on, i=i: self.toggle_item(i, on), scale=k))
         done = sum(it["done"] for it in self.cfg["items"])
         total = len(self.cfg["items"])
         self.set_head_chip(tr("{} из {}").format(done, total), kit.GREEN if total and done == total else kit.ACCENT)
         self.input.setEnabled(len(self.cfg["items"]) < LIMIT)
-        self.adjustSize()
+        if getattr(self, "_grid_cols", None):
+            self.fit_grid(self._grid_cols, self._grid_min)
+        else:
+            self.adjustSize()
 
     def toggle_item(self, i, on):
         self.cfg["items"][i]["done"] = on

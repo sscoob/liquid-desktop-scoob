@@ -1,11 +1,10 @@
 from lang import tr
-from datetime import datetime
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QLabel, QVBoxLayout
+from PySide6.QtCore import QRectF, Qt, QTimer
+from PySide6.QtGui import QFont, QPainter
 
-from core import DesktopWidget, open_uri
-from widgets import tz
+from core import DesktopWidget, grid, open_uri
+from widgets import kit, tz
 
 DAYS = [tr("понедельник"), tr("вторник"), tr("среда"), tr("четверг"), tr("пятница"), tr("суббота"), tr("воскресенье")]
 MONTHS = [tr("января"), tr("февраля"), tr("марта"), tr("апреля"), tr("мая"), tr("июня"),
@@ -16,30 +15,23 @@ class ClockWidget(DesktopWidget):
     key = "clock"
     title = tr("Часы")
     description = tr("Время и дата")
-    # размер задаёт раскладка (подписи), поэтому вместо размеров — (шрифт времени, секунды?, дата?)
-    SHAPES = {"full": (tr("С секундами"), (52, True, True)), "big": (tr("Крупные"), (78, False, True)),
-              "time": (tr("Только время"), (60, False, False))}
+    SHAPES = {"full": (tr("С секундами"), grid(2, 1)), "big": (tr("Крупные"), grid(2, 1)),
+              "time": (tr("Только время"), grid(2, 1))}
+    _SPEC = {"full": (52, True, True, QFont.Light), "big": (74, False, True, QFont.DemiBold),
+             "time": (64, False, False, QFont.Light)}
 
     def __init__(self, **kw):
         super().__init__(**kw)
-        self.time = QLabel()
-        self.date = QLabel(objectName="dim")
-        self.date.setStyleSheet("font-size: 15px;")
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(24, 12, 24, 16)
-        lay.setSpacing(0)
-        lay.addWidget(self.time, alignment=Qt.AlignCenter)
-        lay.addWidget(self.date, alignment=Qt.AlignCenter)
+        self._time_text = ""
+        self._date_text = ""
+        self.apply_shape()
         self.timer = QTimer(self, interval=1000, timeout=self.show_time)
         self.timer.start()
-        self.apply_shape()
+        self.show_time()
 
     def apply_shape(self):
-        size, _, with_date = self.SHAPES[self.shape()][1]
-        self.time.setStyleSheet(f"font-size: {size}px; font-weight: {600 if size > 60 else 300};")
-        self.date.setVisible(with_date)
+        super().apply_shape()
         self.show_time()
-        self.fit_grid(2)  # 2×1 ячейки сетки
 
     def double_click(self):
         open_uri("ms-clock:")  # приложение «Часы» Windows
@@ -49,5 +41,35 @@ class ClockWidget(DesktopWidget):
 
     def show_time(self):
         now = tz.now(self.cfg)
-        self.time.setText(now.strftime("%H:%M:%S" if self.SHAPES[self.shape()][1][1] else "%H:%M"))
-        self.date.setText(f"{DAYS[now.weekday()]}, {now.day} {MONTHS[now.month - 1]}")
+        _, with_sec, _, _ = self._SPEC[self.shape()]
+        t = now.strftime("%H:%M:%S" if with_sec else "%H:%M")
+        d = f"{DAYS[now.weekday()]}, {now.day} {MONTHS[now.month - 1]}"
+        if t != self._time_text or d != self._date_text:
+            self._time_text, self._date_text = t, d
+            self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        self.paint_layer((self.shape(), self._time_text, self._date_text), self._content)
+
+    def _content(self, p):
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+        r = QRectF(self.card()).adjusted(18, 10, -18, -10)
+        fg, dim, _ = kit.ink(self)
+        px, _, with_date, weight = self._SPEC[self.shape()]
+        tf = QFont("Bahnschrift" if weight == QFont.DemiBold else "Segoe UI Light")
+        tf.setPixelSize(px)
+        tf.setWeight(weight)
+        p.setFont(tf)
+        p.setPen(fg)
+        if with_date:
+            th = r.height() * 0.68
+            p.drawText(QRectF(r.left(), r.top() + 4, r.width(), th), Qt.AlignHCenter | Qt.AlignBottom, self._time_text)
+            df = QFont("Segoe UI")
+            df.setPixelSize(15)
+            p.setFont(df)
+            p.setPen(dim)
+            p.drawText(QRectF(r.left(), r.top() + th + 6, r.width(), r.height() - th - 8),
+                       Qt.AlignHCenter | Qt.AlignTop, self._date_text)
+        else:
+            p.drawText(r, Qt.AlignCenter, self._time_text)

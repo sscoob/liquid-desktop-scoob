@@ -15,12 +15,12 @@ class NotesWidget(DesktopWidget):
 
     def __init__(self, **kw):
         super().__init__(**kw)
-        lay = QVBoxLayout(self)
+        self._lay = lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 14, 18, 14)
-        head = QLabel(tr("Заметки"))
-        head.setFixedHeight(22)
-        head.setStyleSheet("font-size: 16px; font-weight: 600;")
-        lay.addWidget(head)
+        self.head = QLabel(tr("Заметки"))
+        self.head.setFixedHeight(22)
+        self.head.setStyleSheet("font-size: 16px; font-weight: 600;")
+        lay.addWidget(self.head)
         self.edit = QPlainTextEdit(self.cfg.get("text", ""))
         self.edit.setPlaceholderText(tr("Пиши здесь…"))
         lay.addWidget(self.edit)
@@ -29,8 +29,17 @@ class NotesWidget(DesktopWidget):
         self.edit.textChanged.connect(self.save_timer.start)
         self.apply_shape()
 
+    def apply_layout_scale(self):
+        k = self.scale()
+        self._lay.setContentsMargins(round(18 * k), round(14 * k), round(18 * k), round(14 * k))
+        self.head.setFixedHeight(max(16, round(22 * k)))
+        self.head.setStyleSheet(f"font-size: {max(11, round(16 * k))}px; font-weight: 600;")
+        self.edit.setStyleSheet(f"font-size: {max(10, round(14 * k))}px; padding: {max(4, round(6 * k))}px;")
+        super().apply_layout_scale()
+
     def apply_shape(self):
-        self.fit_grid(2, min_rows=self.SHAPES[self.shape()][1])  # 2×2, 2×3 или 2×4 ячейки сетки
+        self._grid_cols, self._grid_min = 2, self.SHAPES[self.shape()][1]
+        self.apply_layout_scale()
 
     def sync_preview(self):
         text = self.cfg.get("text", "")

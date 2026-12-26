@@ -10,7 +10,7 @@ from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen, QPixmap
 
 import icons
 from core import DesktopWidget, activity, config, grid, open_uri
-from widgets.weather import fetch, now_values
+from widgets.weather import add_location_actions, fetch, now_values
 from widgets import tz
 
 # такт плавной секундной стрелки: она проходит ~9 px в секунду — при 15 кадрах это 0.6 px за кадр,
@@ -49,6 +49,8 @@ class MeteoClockWidget(DesktopWidget):
 
     def add_actions(self, menu):
         tz.add_menu(menu, self)
+        add_location_actions(menu)
+        menu.addAction(tr("Обновить"), self.refresh_weather)
 
     def push_interval(self):
         # под ярлыками: плавная секундная стрелка, пока смотришь на стол; иначе раз в секунду

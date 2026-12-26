@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QFontMetricsF
 from PySide6.QtWidgets import (QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox, QVBoxLayout,
                                QWidget)
@@ -49,16 +49,20 @@ def valid_key(key):
 
 
 def get_json(url, timeout=10, **params):
-    url += "?" + urllib.parse.urlencode(params)
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"User-Agent": "LiquidDesktopScoob/0.4"})
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.load(r)
     except urllib.error.URLError as ex:
         if not isinstance(ex.reason, ssl.SSLError):
             raise
         applog.warn(f"погода: https не прошёл ({ex.reason}) — пробую http: {url.split('?')[0]}")
     # у сервера бывает просроченный сертификат — тогда по http
-    with urllib.request.urlopen(url.replace("https://", "http://", 1), timeout=timeout) as r:
+    req_http = urllib.request.Request(url.replace("https://", "http://", 1),
+                                      headers={"User-Agent": "LiquidDesktopScoob/0.4"})
+    with urllib.request.urlopen(req_http, timeout=timeout) as r:
         return json.load(r)
 
 
@@ -391,24 +395,160 @@ def find_places(query):
     return out
 
 
+_GEO_LOCK = threading.Lock()
+_GEO_CACHE = {"at": 0.0, "place": None}
+_GEO_ENDPOINTS = (
+    ("https://get.geojs.io/v1/ip/geo.json", "city", "latitude", "longitude", "region", "country"),
+    ("https://ipwho.is/", "city", "latitude", "longitude", "region", "country"),
+    ("https://ipapi.co/json/", "city", "latitude", "longitude", "region", "country_name"),
+)
+
+
+def detect_location(force=False):
+    """Auto-detect approximate user city via free keyless IP geolocation (4s timeout per endpoint)."""
+    now = time.time()
+    with _GEO_LOCK:
+        if not force and _GEO_CACHE["place"] is not None and now - _GEO_CACHE["at"] < 300:
+            return dict(_GEO_CACHE["place"])
+    for url, city_k, lat_k, lon_k, reg_k, ctry_k in _GEO_ENDPOINTS:
+        try:
+            data = get_json(url, timeout=4)
+            if not isinstance(data, dict) or data.get("success") is False or data.get("error"):
+                continue
+            city = str(data.get(city_k) or "").strip()
+            lat = float(data[lat_k])
+            lon = float(data[lon_k])
+            if not city or not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                continue
+            region = ", ".join(x for x in (str(data.get(reg_k) or "").strip(),
+                                           str(data.get(ctry_k) or "").strip()) if x and x != city)
+            place = {"city": city, "lat": lat, "lon": lon, "region": region}
+            with _GEO_LOCK:
+                _GEO_CACHE["at"] = time.time()
+                _GEO_CACHE["place"] = dict(place)
+            return place
+        except Exception:
+            continue
+    return None
+
+
 def set_place(p):
-    """Запомнить место для всех погодных виджетов (Погода, Метеочасы, Солнце)."""
+    """Запомнить место для всех погодных виджетов (Погода, Метеочасы, Солнце, Воздух)."""
     w = config.section("weather")
-    w.update({"city": p["city"], "lat": p["lat"], "lon": p["lon"]})
+    w.update({"city": p["city"], "lat": float(p["lat"]), "lon": float(p["lon"])})
     config.save()
+
+
+def resolve_place(place, allow_detect=True):
+    """Resolve coordinates for weather/sun/air/meteoclock without hardcoding Moscow."""
+    if isinstance(place, dict) and place.get("lat") is not None and place.get("lon") is not None:
+        return {"city": str(place.get("city") or ""), "lat": float(place["lat"]), "lon": float(place["lon"])}
+    city = str(place.get("city") or "").strip() if isinstance(place, dict) else ""
+    if city:
+        found = find_places(city)
+        if found:
+            return dict(found[0])
+        return None
+    if allow_detect:
+        det = detect_location()
+        if det:
+            with _GEO_LOCK:
+                sec = config.section("weather")
+                if sec.get("lat") is None and not (sec.get("city") or "").strip():
+                    sec.update({"city": det["city"], "lat": det["lat"], "lon": det["lon"]})
+                    try:
+                        config.save()
+                    except OSError:
+                        pass
+            return det
+    return None
+
+
+def refresh_weather_widgets():
+    for w in activity.widgets():
+        for name in ("refresh", "refresh_weather"):
+            if w.key in ("weather", "meteoclock", "sun", "air") and hasattr(w, name):
+                getattr(w, name)()
+    try:
+        import sections
+        sections.update_snapshot()
+    except Exception:
+        pass
+
+
+def ask_location_dialog():
+    """Shared city picker dialog usable from Weather, Sun, Air, and MeteoClock."""
+    current = config.section("weather").get("city", "")
+    text, ok = QInputDialog.getText(None, tr("Погода"), tr("Город или село:"), text=current)
+    if not ok or not text.strip():
+        return False
+    try:
+        places = find_places(text.strip())
+    except Exception as _err:
+        applog.error("weather.ask_location_dialog", _err)
+        places = []
+    if not places:
+        QMessageBox.information(None, tr("Погода"), tr("Не нашёл такого места. Попробуй по-другому или латиницей."))
+        return False
+    labels = [f"{p['city']} — {p['region']}" if p.get("region") else p["city"] for p in places]
+    choice, ok = QInputDialog.getItem(None, tr("Погода"), tr("Какое именно?"), labels, 0, False)
+    if ok:
+        set_place(places[labels.index(choice)])
+        refresh_weather_widgets()
+        return True
+    return False
+
+
+class _GeoBus(QObject):
+    done = Signal(object)
+
+
+_geo_bus = None
+
+
+def detect_and_apply(on_done=None):
+    """Detect user location on a background thread and apply on the Qt main thread."""
+    global _geo_bus
+    if _geo_bus is None:
+        _geo_bus = _GeoBus()
+
+    def _apply(place):
+        try:
+            _geo_bus.done.disconnect(_apply)
+        except (TypeError, RuntimeError):
+            pass
+        if place:
+            set_place(place)
+            refresh_weather_widgets()
+        if on_done:
+            on_done(place)
+
+    _geo_bus.done.connect(_apply)
+
+    def _work():
+        place = detect_location(force=True)
+        try:
+            _geo_bus.done.emit(place)
+        except RuntimeError:
+            pass
+
+    threading.Thread(target=_work, daemon=True).start()
+
+
+def add_location_actions(menu):
+    """Standard location menu items for Weather, Sun, Air, and MeteoClock."""
+    menu.addAction(tr("Город или село…"), ask_location_dialog)
+    menu.addAction(tr("Определить место"), detect_and_apply)
 
 
 def fetch(place):
     """Погода для места (в фоновом потоке). place — настройки «Погоды»: точные lat/lon, если место выбрано
-    из списка, иначе только city (ищем по названию). -> данные или {"error": ...}."""
+    из списка, иначе автоопределение или поиск по названию. -> данные или {"error": ...}."""
     try:
-        if "lat" in place:
-            name, lat, lon = place.get("city", ""), place["lat"], place["lon"]
-        else:
-            found = find_places(place.get("city", tr("Москва")))
-            if not found:
-                return {"error": tr("город не найден")}
-            name, lat, lon = found[0]["city"], found[0]["lat"], found[0]["lon"]
+        resolved = resolve_place(place)
+        if not resolved:
+            return {"error": tr("город не найден") if (place or {}).get("city") else tr("Укажи город в «Погоде»")}
+        name, lat, lon = resolved["city"], resolved["lat"], resolved["lon"]
         cfg = config.section("weather")
         source = current_source(cfg)
         sites = {"yandex": lambda: fetch_yandex(lat, lon, cfg["yandex_key"]), "metno": lambda: fetch_metno(lat, lon),
@@ -564,11 +704,12 @@ class WeatherWidget(DesktopWidget):
     key = "weather"
     title = tr("Погода")
     description = tr("Сейчас и на 3 дня (нужен интернет)")
+    SHAPES = {"full": (tr("Полный"), 2), "compact": (tr("Компактный"), 2)}
     loaded = Signal(object)
 
     def __init__(self, **kw):
         super().__init__(**kw)
-        lay = QVBoxLayout(self)
+        self._lay = lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 14, 18, 14)
         self.set_head_chip(tr("загрузка"), kit.GRAY)  # плашка в шапке, как у остальных виджетов
         self.city = QLabel()
@@ -596,24 +737,29 @@ class WeatherWidget(DesktopWidget):
         side.addStretch()
         now.addLayout(side)
         lay.addLayout(now)
+        self.details_box = QWidget()
+        det = QVBoxLayout(self.details_box)
+        det.setContentsMargins(0, 0, 0, 0)
+        det.setSpacing(4)
         # подробности: две строки по три (подпись мелко, значение крупнее)
         self.stats = QGridLayout()
         self.stats.setContentsMargins(0, 2, 0, 0)
         self.stats.setHorizontalSpacing(10)
         self.stats.setVerticalSpacing(4)
-        lay.addLayout(self.stats)
+        det.addLayout(self.stats)
         # по часам на ближайшие 12 часов (каждые 2 часа)
         self.hours = QHBoxLayout()
         self.hours.setContentsMargins(0, 6, 0, 0)
-        lay.addLayout(self.hours)
+        det.addLayout(self.hours)
         self.days = QHBoxLayout()
-        lay.addLayout(self.days)
+        det.addLayout(self.days)
+        lay.addWidget(self.details_box)
         self.source = QLabel(objectName="dim")  # откуда «сейчас»: Яндекс, станция или модель (одна строка)
         self.source.setStyleSheet("font-size: 10px;")
         lay.addWidget(self.source)
         # лишняя высота до целых ячеек — между «сейчас» и прогнозом: прогноз и подпись прижаты к низу
         lay.insertStretch(lay.indexOf(self.source) - 1)
-        self.fit_grid(2)  # 2 ячейки в ширину, высота — целыми ячейками
+        self.apply_shape()
 
         if not valid_key(config.section("weather").get("yandex_key")) and config.section("weather").get("yandex_key"):
             config.section("weather").pop("yandex_key")  # вместо ключа был вставлен текст — убрать, мешает
@@ -623,6 +769,24 @@ class WeatherWidget(DesktopWidget):
         self.timer = QTimer(self, interval=15 * 60 * 1000, timeout=self.refresh)
         self.timer.start()
         self.refresh()
+
+    def apply_layout_scale(self):
+        k = self.scale()
+        self._lay.setContentsMargins(round(18 * k), round(14 * k), round(18 * k), round(14 * k))
+        self.city.setFixedHeight(max(16, round(22 * k)))
+        self.city.setStyleSheet(f"font-size: {max(11, round(16 * k))}px; font-weight: 600;")
+        ico = max(28, round(46 * k))
+        self.icon.setFixedSize(ico, ico)
+        self.temp.setStyleSheet(f"font-size: {max(22, round(36 * k))}px; font-weight: 300;")
+        self.info.setStyleSheet(f"font-size: {max(10, round(13 * k))}px; font-weight: 600;")
+        self.sun.setStyleSheet(f"font-size: {max(9, round(11 * k))}px;")
+        self.source.setStyleSheet(f"font-size: {max(8, round(10 * k))}px;")
+        super().apply_layout_scale()
+
+    def apply_shape(self):
+        self.details_box.setVisible(self.shape() != "compact")
+        self._grid_cols, self._grid_min = 2, 1
+        self.apply_layout_scale()
 
     def double_click(self):
         """Открыть погоду на сайте, откуда она сейчас (у Open-Meteo своей страницы нет — поиск «погода город»)."""
@@ -635,8 +799,9 @@ class WeatherWidget(DesktopWidget):
         elif lat is not None and source == "owm":
             open_uri(f"https://openweathermap.org/weathermap?basemap=map&cities=true&layer=temperature&lat={lat:.4f}&lon={lon:.4f}&zoom=10")
         else:
-            city = urllib.parse.quote(self.cfg.get("city", tr("Москва")))
-            open_uri(f"https://www.google.com/search?q={urllib.parse.quote(tr('погода'))}+{city}")  # «погода город»
+            city = urllib.parse.quote(self.cfg.get("city", ""))
+            q = f"{urllib.parse.quote(tr('погода'))}+{city}" if city else urllib.parse.quote(tr("погода"))
+            open_uri(f"https://www.google.com/search?q={q}")
 
     KEY_HELP = {
         "yandex": tr("Ключ API Яндекс Погоды (берётся в кабинете разработчика:\n"
@@ -677,13 +842,10 @@ class WeatherWidget(DesktopWidget):
         self.refresh_all()
 
     def refresh_all(self):
-        for w in activity.widgets():  # Погода, Метеочасы, Солнце, Воздух — сразу по-новому
-            for name in ("refresh", "refresh_weather"):
-                if w.key in ("weather", "meteoclock", "sun", "air") and hasattr(w, name):
-                    getattr(w, name)()
+        refresh_weather_widgets()
 
     def add_actions(self, menu):
-        menu.addAction(tr("Город или село…"), self.ask_city)
+        add_location_actions(menu)
         sub = menu.addMenu(tr("Откуда погода"))
         now = current_source(self.cfg)
         for name, label in SOURCES.items():
@@ -697,36 +859,20 @@ class WeatherWidget(DesktopWidget):
         menu.addAction(tr("Обновить"), self.refresh)
 
     def ask_city(self):
-        """Название -> список мест с областями -> выбрать своё; запоминаются точные координаты."""
-        text, ok = QInputDialog.getText(None, tr("Погода"), tr("Город или село:"), text=self.cfg.get("city", tr("Москва")))
-        if not ok or not text.strip():
-            return
-        try:
-            places = find_places(text.strip())
-        except Exception as _err:
-            applog.error("weather.WeatherWidget.ask_city", _err)
-            places = []
-        if not places:
-            QMessageBox.information(None, tr("Погода"), tr("Не нашёл такого места. Попробуй по-другому или латиницей."))
-            return
-        labels = [f"{p['city']} — {p['region']}" for p in places]
-        choice, ok = QInputDialog.getItem(None, tr("Погода"), tr("Какое именно?"), labels, 0, False)
-        if ok:
-            set_place(places[labels.index(choice)])
-            self.refresh_all()
+        ask_location_dialog()
 
     def set_city(self, text):
         """Название места — в одну строку с многоточием (длинное «Санкт-Петербург, Ленинградская область» уходило
         за край карточки, проверка 26.11.2026); целиком — в подсказке."""
         f = QFont(self.city.font())
-        f.setPixelSize(16)
+        f.setPixelSize(max(11, round(16 * self.scale())))
         f.setWeight(QFont.DemiBold)
-        width = max(40, self.card().width() - 36 - chip_width(self.head_chip[0]) - 6)
+        width = max(40, round((self.card().width() - 36 - chip_width(self.head_chip[0]) - 6) * self.scale()))
         self.city.setToolTip(text)
         self.city.setText(QFontMetricsF(f).elidedText(text, Qt.ElideRight, width))
 
     def refresh(self):
-        self.set_city(self.cfg.get("city", tr("Москва")))
+        self.set_city(self.cfg.get("city") or tr("Определяю место…"))
         threading.Thread(target=self._fetch_and_show, args=(dict(self.cfg),), daemon=True).start()
 
     def _retry(self):
@@ -795,7 +941,7 @@ class WeatherWidget(DesktopWidget):
             col.addWidget(pic)
             col.addWidget(temps)
             self.days.addWidget(day)
-        self.adjustSize()
+        self.fit_grid(self._grid_cols, self._grid_min)
 
     @staticmethod
     def _clear(lay):

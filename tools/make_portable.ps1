@@ -66,16 +66,14 @@ Pop-Location
 Remove-Item (Join-Path $Out "desktop-widgets\run.bat"), (Join-Path $Out "dynamic-island\run.bat"), `
     (Join-Path $Out "desktop-widgets\requirements.txt"), (Join-Path $Out "dynamic-island\requirements.txt") -ErrorAction SilentlyContinue
 
-# 4. Launchers / Ярлыки запуска
-Set-Content (Join-Path $Out "Start widgets.bat") -Encoding ascii -Value @(
+# 4. Unified launcher / Единый ярлык запуска
+Set-Content (Join-Path $Out "Start Liquid Desktop Scoob.bat") -Encoding ascii -Value @(
     "@echo off", "start `"`" `"%~dp0python\pythonw.exe`" `"%~dp0desktop-widgets\main.py`"")
-Set-Content (Join-Path $Out "Start Dynamic Island.bat") -Encoding ascii -Value @(
-    "@echo off", "start `"`" `"%~dp0python\pythonw.exe`" `"%~dp0dynamic-island\main.py`"")
 
 # 5. Build number (the installed app compares it with the release to offer updates) and icon
 #    Номер сборки (установленная версия сверяет его с релизом) и значок
 $BuildId = Get-Date -Format "yyyyMMdd.HHmm"
-$VersionJson = '{"version":"0.1.0","build": "' + $BuildId + '"}'
+$VersionJson = '{"version":"0.4.0","build": "' + $BuildId + '"}'
 Set-Content (Join-Path $Out "version.json") -Encoding ascii -Value $VersionJson
 Set-Content (Join-Path $Build "version.json") -Encoding ascii -Value $VersionJson
 py -3.12 (Join-Path $PSScriptRoot "make_ico.py") (Join-Path $Out "liquid.ico")

@@ -10,22 +10,19 @@ from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath
 
 import icons
 from core import DesktopWidget, RADIUS, config, grid
-from widgets.weather import find_places, get_json
+from widgets.weather import add_location_actions, get_json, resolve_place
 
 ORANGE, GOLD, CORAL = QColor("#ff9f1c"), QColor("#ffd54a"), QColor("#ff6b4a")
 TWILIGHT = QColor("#6366f1")
 
 
 def fetch_sun(place):
-    """Восход и закат для места из «Погоды» (точные координаты, если выбраны из списка)."""
+    """Восход и закат для места из «Погоды» (точные координаты или автоопределение местоположения)."""
     try:
-        if "lat" in place:
-            name, lat, lon = place.get("city", ""), place["lat"], place["lon"]
-        else:
-            found = find_places(place.get("city", tr("Москва")))
-            if not found:
-                return {"error": tr("город не найден")}
-            name, lat, lon = found[0]["city"], found[0]["lat"], found[0]["lon"]
+        resolved = resolve_place(place)
+        if not resolved:
+            return {"error": tr("город не найден") if (place or {}).get("city") else tr("Укажи город в «Погоде»")}
+        name, lat, lon = resolved["city"], resolved["lat"], resolved["lon"]
         data = get_json("https://api.open-meteo.com/v1/forecast", latitude=lat, longitude=lon,
                         daily="sunrise,sunset", timezone="auto", forecast_days=2)
         data["name"] = name
@@ -50,6 +47,10 @@ class SunWidget(DesktopWidget):
         self.timer = QTimer(self, interval=60 * 1000, timeout=self.on_minute)  # солнце сдвигается за минуту
         self.timer.start()
         self.refresh()
+
+    def add_actions(self, menu):
+        add_location_actions(menu)
+        menu.addAction(tr("Обновить"), self.refresh)
 
     def refresh(self):
         place = dict(config.section("weather"))
