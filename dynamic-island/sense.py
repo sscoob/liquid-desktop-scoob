@@ -380,3 +380,36 @@ def parse_toast(payload):
             image = src
             break
     return {"title": texts[0] if texts else "", "text": " ".join(texts[1:3]), "image": image}
+
+
+class _SYSTEM_POWER_STATUS(ctypes.Structure):
+    _fields_ = [
+        ("ACLineStatus", ctypes.c_ubyte),
+        ("BatteryFlag", ctypes.c_ubyte),
+        ("BatteryLifePercent", ctypes.c_ubyte),
+        ("SystemStatusFlag", ctypes.c_ubyte),
+        ("BatteryLifeTime", wt.DWORD),
+        ("BatteryFullLifeTime", wt.DWORD),
+    ]
+
+
+_kernel32 = ctypes.windll.kernel32
+_kernel32.GetSystemPowerStatus.argtypes = [ctypes.POINTER(_SYSTEM_POWER_STATUS)]
+_kernel32.GetSystemPowerStatus.restype = wt.BOOL
+
+
+def power_status():
+    """Laptop battery / AC status via Win32 GetSystemPowerStatus, or None on battery-less desktops."""
+    st = _SYSTEM_POWER_STATUS()
+    if not _kernel32.GetSystemPowerStatus(ctypes.byref(st)):
+        return None
+    if (st.BatteryFlag & 128) or st.BatteryLifePercent > 100 or st.ACLineStatus == 255:
+        return None
+    life = int(st.BatteryLifeTime)
+    return {
+        "plugged": st.ACLineStatus == 1,
+        "charging": bool(st.BatteryFlag & 8),
+        "percent": int(st.BatteryLifePercent),
+        "life_secs": life if 0 < life < 0xFFFFFFFF else None,
+    }
+

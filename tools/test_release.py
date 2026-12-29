@@ -561,6 +561,38 @@ def check_v040_widgets(catalog):
         catalog.set_startup_both(False)
         assert state == {"w": False, "i": False} and not catalog.autostart_both.isChecked()
 
+    # 6. v0.6.0: XamlWindow false fullscreen fix, Zen hotkey parser, OS recovery, Active filter, Round-3 widgets.
+    import glass
+    assert "XamlWindow" in glass.SHELL_CLASSES and glass.TASKBAR_CREATED_MSG > 0
+    assert glass.parse_hotkey("ctrl+alt+w") is not None and glass.parse_hotkey("bad+key") is None
+    assert glass.parse_hotkey("") is None
+    catalog.apply_zen_hotkey("")
+    assert catalog.zen_hotkey == ""
+    catalog.recover_display()
+    catalog.list_filter.set_quiet("on")
+    catalog.filter_list("")
+    assert not catalog.rows["clock"].isHidden() and catalog.rows["dice"].isHidden()
+    catalog.list_filter.set_quiet("all")
+    catalog.filter_list("")
+    assert not catalog.rows["dice"].isHidden()
+    from widgets import currency as w_cur, clipboard as w_clip, air as w_air, worldclock as w_wc
+    assert "PHP" in w_cur.BASES and "PHP" in w_cur.WATCH["USD"] and "USD" in w_cur.WATCH["PHP"]
+    w_clip.History.items = [("hello liquid 0.6.0", time.time())]
+    for cls in (w_clip.ClipboardWidget, w_air.AirWidget, w_wc.WorldClockWidget, w_cur.CurrencyWidget):
+        inst = cls()
+        if cls is w_air.AirWidget:
+            inst.data = {"european_aqi": 28, "pm2_5": 8.4, "pm10": 14.2, "nitrogen_dioxide": 9.1}
+        elif cls is w_cur.CurrencyWidget:
+            inst.cfg["base"] = "PHP"
+            inst.cfg.setdefault("history", {})["PHP"] = {
+                "day": "2026-12-29",
+                "now": {"USD": 58.12, "EUR": 61.40, "GBP": 73.25, "JPY": 0.38},
+                "prev": {"USD": 57.90, "EUR": 61.80, "GBP": 73.25, "JPY": 0.37},
+            }
+        assert not inst.grab().isNull()
+        inst.deleteLater()
+    w_clip.History.items = []
+
 
 def check_hoversage(w, providers):
     import core
@@ -1024,6 +1056,47 @@ def check_cluster(w):
             n_reader.read()
             with patch.object(di_sense.sqlite3, "connect", side_effect=AssertionError("unexpected sqlite open")):
                 assert n_reader.read() == []
+        # v0.6.0: XamlWindow filter, OS recovery, multi-monitor target_screen, media None guard, battery HUD toast.
+        import screen as di_screen
+        assert "XamlWindow" in di_screen.SHELL and di_screen.TASKBAR_CREATED_MSG > 0
+        w.recover_display()
+        for mon_val in ("primary", "cursor", "0", "99"):
+            with patch.dict(di.settings.data, monitor=mon_val):
+                assert w.target_screen() is not None
+        import asyncio as _aio
+        import media as di_media
+        fake_sess = Mock()
+        fake_sess.try_get_media_properties_async = lambda: _aio.sleep(0, result=None)
+        fake_sess.get_timeline_properties.return_value = None
+        fake_sess.get_playback_info.return_value = None
+        m_dummy = Mock()
+        m_dummy._session = lambda: _aio.sleep(0, result=fake_sess)
+        assert _aio.run(di_media.Media._read(m_dummy)) is None
+        w.power_prev = {"plugged": False, "charging": False, "percent": 82, "life_secs": 9000}
+        w.power_warned.clear()
+        w.power_checked = 0.0
+        w.toast = None
+        with patch.object(di_sense, "power_status",
+                          return_value={"plugged": True, "charging": True, "percent": 84, "life_secs": None}), \
+                patch.dict(di.settings.data, battery_toast=True):
+            w.check_power()
+        assert w.toast and w.toast["kind"] == "battery" and w.toast["state"] == "plugged"
+        assert settle(["toast", "clock"], False, False).save("island-battery-toast.png")
+        w.power_checked = 0.0
+        w.toast = None
+        with patch.object(di_sense, "power_status",
+                          return_value={"plugged": False, "charging": False, "percent": 18, "life_secs": 3600}), \
+                patch.dict(di.settings.data, battery_toast=True):
+            w.check_power()
+        assert w.toast and w.toast["kind"] == "battery" and w.toast["state"] == "unplugged"
+        w.power_checked = 0.0
+        w.toast = None
+        with patch.object(di_sense, "power_status",
+                          return_value={"plugged": False, "charging": False, "percent": 15, "life_secs": 2400}), \
+                patch.dict(di.settings.data, battery_toast=True):
+            w.check_power()
+        assert w.toast and w.toast["kind"] == "battery" and w.toast["state"] == "low"
+        w.toast = None
     w.poll()
 
 
@@ -1046,10 +1119,10 @@ def check_release():
     assert repo in bugreport.build_url()
     assert not hasattr(bugreport, "support")
     import applog
-    assert "0.5.0" in bugreport.version() and applog._version(str(Path.cwd())).startswith("0.5.0 ")
-    assert "AppVersion=0.5.0 " in installer and "AppVerName=Liquid Desktop Scoob 0.5.0" in installer
-    assert '"version":"0.5.0"' in (ROOT / "tools/make_portable.ps1").read_text("utf-8")
-    assert "version-0.5.0-" in (ROOT / "README.md").read_text("utf-8")
+    assert "0.6.0" in bugreport.version() and applog._version(str(Path.cwd())).startswith("0.6.0 ")
+    assert "AppVersion=0.6.0 " in installer and "AppVerName=Liquid Desktop Scoob 0.6.0" in installer
+    assert '"version":"0.6.0"' in (ROOT / "tools/make_portable.ps1").read_text("utf-8")
+    assert "version-0.6.0-" in (ROOT / "README.md").read_text("utf-8")
     for shared in ("applog.py", "skins.py", "lang.py", "ipc.py", "lang_en.json", "lang_es.json", "lang_uk.json"):
         assert (ROOT / WIDGETS / shared).read_bytes() == (ROOT / ISLAND / shared).read_bytes(), f"out of sync: {shared}"
     assert mods.check_entry(json.loads((ROOT / "mods/index.json").read_text("utf-8"))["mods"][0])

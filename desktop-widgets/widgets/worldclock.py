@@ -4,7 +4,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QPainter
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 
 import icons
 from core import SHADOW, DesktopWidget, config, grid, grid_rows, open_uri
@@ -81,13 +81,17 @@ class WorldClockWidget(DesktopWidget):
     def paintEvent(self, event):
         self.clean_cities()  # настройки могли поменять снаружи (импорт, правка файла)
         super().paintEvent(event)  # стекло
-        p = QPainter(self)
+        here = datetime.now().astimezone()
+        key = (tuple(self.cfg["cities"]), self.shape(), here.day, here.hour, here.minute)
+        self.paint_layer(key, self._content)
+
+    def _content(self, p):
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         r = QRectF(self.card()).adjusted(18, 12, -18, -10)
         dark = bool(self.dark)
         fg = QColor("#ededf0") if dark else QColor("#151517")
         dim = QColor(fg)
-        dim.setAlpha(130)
+        dim.setAlpha(135)
         head = QFont("Segoe UI Semibold")
         head.setPixelSize(15)
         p.setFont(head)
@@ -102,49 +106,55 @@ class WorldClockWidget(DesktopWidget):
         time_font = QFont("Bahnschrift SemiBold")
         time_font.setPixelSize(24)
         if self.shape() == "tiles":
-            self._tiles(p, r, here, fg, dim, name_font, sub_font, time_font)
+            self._tiles(p, r, here, fg, dim, name_font, sub_font, time_font, dark)
             return
-        step = max(ROW, (r.height() - 32) / len(self.cfg["cities"]))  # строки — на всю высоту ячеек сетки
+        row_bg = QColor(255, 255, 255, 14 if dark else 86)
+        row_rim = QColor(255, 255, 255, 24 if dark else 122)
+        step = max(ROW, (r.height() - 32) / len(self.cfg["cities"]))
         for i, city in enumerate(self.cfg["cities"]):
             t = datetime.now(ZoneInfo(CITIES[city]))
-            top = r.top() + 32 + i * step + (step - ROW) / 2
+            box = QRectF(r.left() - 4, r.top() + 32 + i * step + 2, r.width() + 8, step - 6)
+            p.setPen(QPen(row_rim, 1))
+            p.setBrush(row_bg)
+            p.drawRoundedRect(box, 11, 11)
+            top = box.center().y() - 20
             day = 7 <= t.hour < 19
-            p.drawPixmap(QPointF(r.left(), top + 8), icons.pixmap("sun" if day else "moon", 24))
+            p.drawPixmap(QPointF(box.left() + 8, top + 8), icons.pixmap("sun" if day else "moon", 24))
             p.setFont(name_font)
             p.setPen(fg)
-            p.drawText(QRectF(r.left() + 34, top + 3, 150, 20), Qt.AlignLeft | Qt.AlignVCenter, tr(city))
+            p.drawText(QRectF(box.left() + 40, top + 2, 146, 20), Qt.AlignLeft | Qt.AlignVCenter, tr(city))
             p.setFont(sub_font)
             p.setPen(dim)
             when = "" if t.date() == here.date() else (tr(" · завтра") if t.date() > here.date() else tr(" · вчера"))
-            p.drawText(QRectF(r.left() + 34, top + 21, 170, 16), Qt.AlignLeft | Qt.AlignVCenter,
+            p.drawText(QRectF(box.left() + 40, top + 20, 162, 16), Qt.AlignLeft | Qt.AlignVCenter,
                        hours(t.utcoffset() - here.utcoffset()) + when)
             p.setFont(time_font)
             p.setPen(fg)
-            p.drawText(QRectF(r.left(), top, r.width(), 40), Qt.AlignRight | Qt.AlignVCenter, t.strftime("%H:%M"))
+            p.drawText(QRectF(box.left(), top, box.width() - 10, 40), Qt.AlignRight | Qt.AlignVCenter, t.strftime("%H:%M"))
 
-    def _tiles(self, p, r, here, fg, dim, name_font, sub_font, time_font):
-        """Вид «Плитки»: города по два в ряд — плашка с городом, крупным временем и разницей."""
+    def _tiles(self, p, r, here, fg, dim, name_font, sub_font, time_font, dark):
+        """Вид «Плитки»: города по два в ряд — стеклянная плашка с городом, крупным временем и разницей."""
         w = (r.width() - 10) / 2
-        tile_bg = QColor(fg)
-        tile_bg.setAlpha(18)
+        tile_bg = QColor(255, 255, 255, 16 if dark else 94)
+        tile_rim = QColor(255, 255, 255, 28 if dark else 130)
         time_font.setPixelSize(22)
         rows = (len(self.cfg["cities"]) + 1) // 2
-        step = max(TILE, (r.height() - 32) / rows)  # плитки — на всю высоту ячеек сетки
+        step = max(TILE, (r.height() - 32) / rows)
         for i, city in enumerate(self.cfg["cities"]):
             t = datetime.now(ZoneInfo(CITIES[city]))
             box = QRectF(r.left() + (i % 2) * (w + 10), r.top() + 32 + (i // 2) * step, w, step - 8)
-            p.setPen(Qt.NoPen)
+            p.setPen(QPen(tile_rim, 1))
             p.setBrush(tile_bg)
             p.drawRoundedRect(box, 12, 12)
-            inner = box.adjusted(10, 3, -10, -3)
+            inner = box.adjusted(10, 4, -10, -4)
             p.setFont(name_font)
             p.setPen(fg)
             p.drawText(QRectF(inner.left(), inner.top(), inner.width() - 20, 18), Qt.AlignLeft | Qt.AlignVCenter, tr(city))
             p.drawPixmap(QPointF(inner.right() - 18, inner.top() + 1), icons.pixmap("sun" if 7 <= t.hour < 19 else "moon", 18))
             p.setFont(time_font)
-            p.drawText(QRectF(inner.left(), inner.bottom() - 26, inner.width(), 26), Qt.AlignLeft | Qt.AlignVCenter,
+            p.drawText(QRectF(inner.left(), inner.bottom() - 25, inner.width(), 25), Qt.AlignLeft | Qt.AlignVCenter,
                        t.strftime("%H:%M"))
             p.setFont(sub_font)
             p.setPen(dim)
-            p.drawText(QRectF(inner.left(), inner.bottom() - 26, inner.width(), 26), Qt.AlignRight | Qt.AlignVCenter,
+            p.drawText(QRectF(inner.left(), inner.bottom() - 25, inner.width(), 25), Qt.AlignRight | Qt.AlignVCenter,
                        hours(t.utcoffset() - here.utcoffset()))

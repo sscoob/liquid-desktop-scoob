@@ -167,7 +167,8 @@ def _qt_handler(mode, ctx, msg):
     if mode == QtMsgType.QtDebugMsg or mode == QtMsgType.QtInfoMsg:
         return
     # шумные и безвредные сообщения Windows-платформы Qt
-    for junk in ("QWindowsWindow::setGeometry", "SetProcessDpiAwarenessContext", "QFont::setPointSize"):
+    for junk in ("QWindowsWindow::setGeometry", "SetProcessDpiAwarenessContext", "QFont::setPointSize",
+                 "Retrying to obtain clipboard."):
         if junk in msg:
             return
     kind = {QtMsgType.QtWarningMsg: "предупреждение Qt", QtMsgType.QtCriticalMsg: "ошибка Qt",
@@ -225,10 +226,10 @@ def _version(root):
     for path in (os.path.join(os.path.dirname(root), "version.json"), os.path.join(root, "version.json")):
         try:
             with open(path, encoding="utf-8-sig") as f:
-                return "0.5.0 сборка " + str(json.load(f)["build"])
+                return "0.6.0 сборка " + str(json.load(f)["build"])
         except (OSError, ValueError, KeyError, TypeError):
             pass
-    return "0.5.0 из исходников"
+    return "0.6.0 из исходников"
 
 
 def screens():

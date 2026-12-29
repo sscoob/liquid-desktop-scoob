@@ -301,6 +301,7 @@ SHELL_CLASSES = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowW
                  # «Пуск», поиск, буфер Win+V, центр уведомлений — окна во весь монитор, но это не игра:
                  # у тестера на каждое открытие виджеты уходили в игровой режим и обратно — мигали
                  "Windows.UI.Core.CoreWindow", "ForegroundStaging", "MultitaskingViewFrame",
+                 "XamlWindow", "Shell_InputSwitchTopLevelWindow", "ControlCenterWindow",
                  # оверлеи поверх игр (NVIDIA Alt+Z, Steam) — прозрачные окна во весь экран
                  "CEF-OSC-WIDGET", "SteamOverlayWindow"}
 
@@ -345,6 +346,9 @@ def foreground():
         buf2 = ctypes.create_unicode_buffer(256)
         user32.GetWindowTextW(hwnd, buf2, 256)
         return "window" if buf2.value == tr("Виджеты") else "desktop"
+    if user32.IsZoomed(hwnd) and user32.GetWindowLongW(hwnd, -16) & 0x00C00000:
+        # Maximized titled window (e.g., auto-hide taskbar) is not a fullscreen game.
+        return "window"
     win, monitor = window_rect(hwnd)
     if win != monitor:
         return "window"
@@ -1544,6 +1548,83 @@ def open_windows():
         return True
     user32.EnumWindows(each, 0)
     return out
+
+
+# ---------- global hotkeys & Windows display / Explorer / GPU recovery ----------
+
+WM_HOTKEY, WM_DISPLAYCHANGE, WM_DWMCOMPOSITIONCHANGED, WM_POWERBROADCAST = 0x0312, 0x007E, 0x031E, 0x0218
+PBT_RESUME_CODES = (0x0007, 0x0012)  # PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC
+HOTKEY_MODS = {"alt": 0x0001, "ctrl": 0x0002, "shift": 0x0004, "win": 0x0008}
+user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
+user32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
+user32.RegisterWindowMessageW.argtypes = [wt.LPCWSTR]
+user32.RegisterWindowMessageW.restype = wt.UINT
+TASKBAR_CREATED_MSG = int(user32.RegisterWindowMessageW("TaskbarCreated"))
+
+
+def parse_hotkey(text):
+    """'ctrl+alt+w' -> (modifiers, vk) or None."""
+    if not text or not isinstance(text, str):
+        return None
+    mods, vk = 0x4000, None  # MOD_NOREPEAT
+    for part in text.lower().replace(" ", "").split("+"):
+        if part in HOTKEY_MODS:
+            mods |= HOTKEY_MODS[part]
+        elif len(part) == 1 and part.isascii() and part.isalnum() and vk is None:
+            vk = ord(part.upper())
+        elif part.startswith("f") and part[1:].isdigit() and 1 <= int(part[1:]) <= 24 and vk is None:
+            vk = 0x6F + int(part[1:])
+        else:
+            return None
+    return (mods, vk) if vk is not None and mods != 0x4000 else None
+
+
+def register_hotkey(hwnd, ident, text):
+    """Register global Windows hotkey on hwnd. Empty text unregisters."""
+    user32.UnregisterHotKey(hwnd, ident)
+    parsed = parse_hotkey(text)
+    if parsed is None:
+        return False
+    return bool(user32.RegisterHotKey(hwnd, ident, *parsed))
+
+
+def unregister_hotkey(hwnd, ident):
+    user32.UnregisterHotKey(hwnd, ident)
+
+
+def is_hotkey(message, ident):
+    msg = wt.MSG.from_address(int(message))
+    return msg.message == WM_HOTKEY and msg.wParam == ident
+
+
+def is_display_recovery(message):
+    """True when Explorer restarts (TaskbarCreated), GPU/display resets, DWM restarts, or PC wakes."""
+    msg = wt.MSG.from_address(int(message))
+    m = msg.message
+    if m in (WM_DISPLAYCHANGE, WM_DWMCOMPOSITIONCHANGED):
+        return True
+    if TASKBAR_CREATED_MSG and m == TASKBAR_CREATED_MSG:
+        return True
+    return m == WM_POWERBROADCAST and msg.wParam in PBT_RESUME_CODES
+
+
+def reset_caches():
+    """Drop stale GDI DIB, desktop HWND, and wallpaper caches after GPU/display/Explorer recovery."""
+    with _DESK_LOCK:
+        dib = _DESK.get("dib")
+        if dib is not None:
+            try:
+                gdi32.SelectObject(dib[1], dib[3])
+                gdi32.DeleteObject(dib[2])
+                gdi32.DeleteDC(dib[1])
+            except Exception:
+                pass
+        _DESK.update(at=0.0, arr=None, org=(0, 0), dib=None)
+    _desktop.update(hwnd=None, at=0.0)
+    wallpaper.key = None
+    wallpaper.screens = {}
+    _wpe_prev.clear()
+
 
 
 def overlaps(a, b):

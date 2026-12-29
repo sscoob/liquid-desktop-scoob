@@ -121,7 +121,7 @@ SIZES = {("music", False): (236, H), ("music", True): (384, 156), ("music", "min
          ("newyear", False): (150, H), ("newyear", True): (384, 132)}  # «Всегда показывать»: время, наведи — и дата
 # короткие сообщения: ширина; не раскрываются
 TOASTS = {"volume": 270, "clip": 300, "caps": 196, "device": 290, "island": 260, "weather": 300, "layout": 196,
-          "quota": 360, "shot": 340, "notif": 392}
+          "quota": 360, "battery": 288, "shot": 340, "notif": 392}
 TOAST_H = {"shot": 88, "notif": 68}     # скриншот — с крупным превью
 HANGUP = QColor("#ff3b30")      # красная «сбросить звонок»
 MIC, CAM = QColor("#ff9f0a"), QColor("#30d158")   # точки «микрофон / камера в работе», как на айфоне
@@ -341,6 +341,10 @@ class Island(QWidget):
         self.hs_summary = None                # сводка AI-лимитов из Hoversage
         self.hs_alerts_seen = set()
         self.hs_seeded = False
+        self.power_prev = None
+        self.power_checked = 0.0
+        self.power_warned = set()
+        self._recovering = False
         QApplication.clipboard().dataChanged.connect(self.on_clip)
         Media.get().changed.connect(self.on_media)
         self.hook = screen.watch_screenshot_keys(self.on_screenshot)
@@ -365,9 +369,11 @@ class Island(QWidget):
         self.enter_timer = QTimer(self, singleShot=True, interval=120, timeout=self.confirm_hover)
         self.leave_timer = QTimer(self, singleShot=True, interval=450, timeout=lambda: self.set_hover(False))
         self.anim.setInterval(self.frame)
-        self.on_primary(QApplication.primaryScreen())
-        # главный экран сменили (подключили монитор, закрыли крышку ноутбука) — переехать на него
-        QApplication.instance().primaryScreenChanged.connect(self.on_primary)
+        self.sync_monitor()
+        app_inst = QApplication.instance()
+        app_inst.primaryScreenChanged.connect(lambda _s: self.sync_monitor())
+        app_inst.screenAdded.connect(lambda _s: self.sync_monitor())
+        app_inst.screenRemoved.connect(lambda _s: self.sync_monitor())
         # горячая клавиша «спрятать / вернуть» (в config.json: "hotkey", например "ctrl+alt+i" или "win+shift+f9")
         self.hotkey = settings.get("hotkey", "ctrl+alt+i")
         self.hotkey_ok = screen.register_hotkey(int(self.winId()), HOTKEY_ID, self.hotkey)
@@ -379,10 +385,28 @@ class Island(QWidget):
         self.poll()
 
     def nativeEvent(self, event_type, message):
-        if event_type == b"windows_generic_MSG" and screen.is_hotkey(message, HOTKEY_ID):
-            self.toggle()
-            return True, 0
+        if event_type == b"windows_generic_MSG":
+            if screen.is_hotkey(message, HOTKEY_ID):
+                self.toggle()
+                return True, 0
+            if screen.is_display_recovery(message) and not self._recovering:
+                self._recovering = True
+                QTimer.singleShot(250, self.recover_display)
         return False, 0
+
+    def recover_display(self):
+        """Recover cleanly after Explorer restart, GPU driver reset, display change, or sleep wake."""
+        self._recovering = False
+        screen.reset_caches()
+        self.sync_monitor(force=True)
+        self.apply_capture()
+        tray = getattr(self, "tray", None)
+        if tray is not None:
+            tray.hide()
+            tray.show()
+        if self.isVisible():
+            self.grab_bg()
+            self.update()
 
     @property
     def is_dark(self):
@@ -407,6 +431,27 @@ class Island(QWidget):
         self.set_enabled(on)
         if on:
             self.show_toast("island", 1.4)
+
+    def target_screen(self):
+        """Resolve configured monitor ('primary', 'cursor', or '0', '1', ...) with safe primary fallback."""
+        screens = QApplication.screens()
+        prim = QApplication.primaryScreen() or (screens[0] if screens else None)
+        mode = str(settings.get("monitor", "primary") or "primary").lower()
+        if mode == "cursor":
+            at = QApplication.screenAt(QCursor.pos())
+            return at if at is not None else prim
+        if mode.isdigit():
+            idx = int(mode)
+            if 0 <= idx < len(screens):
+                return screens[idx]
+        return prim
+
+    def sync_monitor(self, force=False):
+        scr = self.target_screen()
+        if scr is None:
+            return
+        if force or scr is not getattr(self, "_monitor", None):
+            self.on_primary(scr)
 
     def on_primary(self, scr):
         if scr is None:
@@ -818,6 +863,44 @@ class Island(QWidget):
             self.ripple(None, RED if urgent else ORANGE)
             break
 
+    def check_power(self):
+        """Laptop battery / charger liquid-glass toast (plugged in, unplugged, 20% & 10% alerts)."""
+        now = time.monotonic()
+        if now - self.power_checked < 1.0:
+            return
+        self.power_checked = now
+        st = sense.power_status()
+        if st is None:
+            self.power_prev = None
+            return
+        prev = self.power_prev
+        self.power_prev = st
+        if prev is None:
+            if not st["plugged"]:
+                if st["percent"] <= 20:
+                    self.power_warned.add(20)
+                if st["percent"] <= 10:
+                    self.power_warned.add(10)
+            return
+        if st["plugged"]:
+            self.power_warned.clear()
+        if not settings.get("battery_toast", True) or self.full_screen():
+            return
+        if st["plugged"] != prev["plugged"]:
+            kind = "plugged" if st["plugged"] else "unplugged"
+            self.show_toast("battery", 3.2, state=kind, percent=st["percent"],
+                            charging=st["charging"], life_secs=st["life_secs"])
+            self.ripple(None, GREEN if st["plugged"] else (ORANGE if st["percent"] <= 20 else BLUE))
+            return
+        if not st["plugged"]:
+            for thresh, color in ((10, RED), (20, ORANGE)):
+                if st["percent"] <= thresh and thresh not in self.power_warned:
+                    self.power_warned.add(thresh)
+                    self.show_toast("battery", 4.5, state="low", percent=st["percent"],
+                                    charging=False, life_secs=st["life_secs"])
+                    self.ripple(None, color)
+                    break
+
     def check_notes(self):
         """Пришло уведомление (Telegram, Discord…) — капсула раскрывается: аватар, от кого, первая строка."""
         notes = self.sense.notes
@@ -927,11 +1010,14 @@ class Island(QWidget):
         self.peek_kind, self.peek_until = kind, time.monotonic() + seconds
 
     def full_screen(self):
-        """Игра или видео на весь главный экран — острова не видно."""
+        """Игра или видео на весь экран острова — острова не видно."""
         monitor = screen.fullscreen_monitor()
         if monitor is None:
             return False
-        g = QApplication.primaryScreen().geometry()
+        scr = getattr(self, "_monitor", None) or QApplication.primaryScreen()
+        if scr is None:
+            return False
+        g = scr.geometry()
         return monitor[:2] == (g.x(), g.y())
 
     def wanted_lang(self):
@@ -957,6 +1043,7 @@ class Island(QWidget):
         if self.wanted_lang() != lang.LANG:  # язык виджетов поменяли, а остров «как у виджетов»
             self.restart()
             return
+        self.sync_monitor()
         self.refresh_look()
         self.check_audio()
         self.check_caps()
@@ -964,6 +1051,7 @@ class Island(QWidget):
         self.check_layout()
         self.check_notes()
         self.check_hoversage()
+        self.check_power()
         if self.toast and self.toast["kind"] in ("shot", "notif") and self.hover:  # читают — не убирать
             self.toast["until"] = max(self.toast["until"], time.monotonic() + 1.0)
         if self.toast and time.monotonic() >= self.toast["until"]:
@@ -2713,6 +2801,65 @@ class Island(QWidget):
             p.setPen(DIM)
             p.drawText(QRectF(x, r.top() + 35, w, 20), Qt.AlignLeft | Qt.AlignVCenter,
                        elide(t.get("text", ""), font(12, "Segoe UI"), w))
+        elif kind == "battery":  # Laptop AC / battery liquid-glass toast
+            state = t.get("state", "plugged")
+            pct = max(0, min(100, int(t.get("percent", 100))))
+            plugged = state == "plugged"
+            accent = GREEN if plugged else (RED if pct <= 10 else ORANGE if pct <= 20 else BLUE)
+            wash = QRadialGradient(QPointF(r.left() + 34, cy), r.width() * 0.52)
+            wash.setColorAt(0.0, with_alpha(accent, 0.28 if DARK else 0.16))
+            wash.setColorAt(1.0, with_alpha(accent, 0.0))
+            p.fillRect(r, wash)
+            # Crisp vector battery shell + glowing fill + bolt when charging
+            bx, by, bw, bh = r.left() + 14.0, cy - 7.5, 24.0, 15.0
+            body = QRectF(bx, by, bw, bh)
+            p.setPen(QPen(with_alpha(FG, 0.72), 1.4))
+            p.setBrush(soft(26))
+            p.drawRoundedRect(body, 4.0, 4.0)
+            p.setPen(Qt.NoPen)
+            p.setBrush(with_alpha(FG, 0.65))
+            p.drawRoundedRect(QRectF(body.right() + 1.2, cy - 3.0, 2.4, 6.0), 1.1, 1.1)
+            inner = body.adjusted(2.4, 2.4, -2.4, -2.4)
+            fw = max(2.5, inner.width() * (pct / 100.0)) if pct > 0 else 0.0
+            if fw > 0:
+                bg_grad = QLinearGradient(inner.left(), 0, inner.left() + fw, 0)
+                bg_grad.setColorAt(0.0, accent.darker(108))
+                bg_grad.setColorAt(1.0, accent.lighter(118))
+                p.setBrush(bg_grad)
+                p.drawRoundedRect(QRectF(inner.left(), inner.top(), fw, inner.height()), 2.0, 2.0)
+            if plugged:
+                bc = body.center()
+                bolt = QPainterPath(QPointF(bc.x() + 1.4, bc.y() - 5.2))
+                for pt in (QPointF(bc.x() - 3.2, bc.y() + 0.6), QPointF(bc.x() - 0.2, bc.y() + 0.6),
+                           QPointF(bc.x() - 1.4, bc.y() + 5.2), QPointF(bc.x() + 3.2, bc.y() - 0.6),
+                           QPointF(bc.x() + 0.2, bc.y() - 0.6)):
+                    bolt.lineTo(pt)
+                bolt.closeSubpath()
+                p.setPen(QPen(QColor(0, 0, 0, 140), 1.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.setBrush(QColor("#ffffff"))
+                p.drawPath(bolt)
+            # Label + optional remaining time + right percentage
+            if plugged:
+                title_s = tr("Заряжено") if pct >= 100 else tr("Зарядка")
+            elif state == "low":
+                title_s = tr("Мало заряда")
+            else:
+                life = t.get("life_secs")
+                if life and life >= 60:
+                    mins = life // 60
+                    hrs, rem = divmod(mins, 60)
+                    rem_s = tr("{} ч {} м").format(hrs, rem) if hrs else tr("{} мин").format(rem)
+                    title_s = tr("От батареи · {}").format(rem_s)
+                else:
+                    title_s = tr("От батареи")
+            x = r.left() + 50.0
+            w = r.right() - 62.0 - x
+            p.setFont(font(13))
+            p.setPen(FG)
+            p.drawText(QRectF(x, r.top(), w, r.height()), Qt.AlignLeft | Qt.AlignVCenter, elide(title_s, font(13), w))
+            p.setFont(font(14, "Bahnschrift SemiBold"))
+            p.setPen(accent.lighter(118) if DARK else accent.darker(155))
+            p.drawText(QRectF(r.right() - 58.0, r.top(), 44.0, r.height()), Qt.AlignRight | Qt.AlignVCenter, f"{pct}%")
         elif kind == "quota":  # Hoversage low-quota / rate-limit alert toast
             urgent = t.get("status") == "rate_limited" or t.get("used", 0) >= 95
             accent = RED if urgent else ORANGE

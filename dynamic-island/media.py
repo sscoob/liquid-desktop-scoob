@@ -180,7 +180,11 @@ class Media(QObject):
         for s in self.manager.get_sessions():
             sessions.setdefault(s.source_app_user_model_id, s)
         current = self.manager.get_current_session()
-        status = {app: int(s.get_playback_info().playback_status) for app, s in sessions.items()}
+        status = {}
+        for app, s in sessions.items():
+            pb = s.get_playback_info()
+            if pb is not None:
+                status[app] = int(pb.playback_status)
         self.chosen = choose(status, self.chosen, current.source_app_user_model_id if current else None)
         return sessions.get(self.chosen)
 
@@ -203,10 +207,12 @@ class Media(QObject):
             return None
         props = await s.try_get_media_properties_async()
         t, pb = s.get_timeline_properties(), s.get_playback_info()
+        if props is None or pb is None:
+            return None
         playing = int(pb.playback_status) == PLAYING
-        pos = t.position.total_seconds()
-        duration = t.end_time.total_seconds()
-        if playing and t.last_updated_time:  # плеер обновляет позицию не каждую секунду — досчитываем сами
+        pos = t.position.total_seconds() if t is not None and t.position is not None else 0.0
+        duration = t.end_time.total_seconds() if t is not None and t.end_time is not None else 0.0
+        if playing and t is not None and t.last_updated_time:  # плеер обновляет позицию не каждую секунду — досчитываем сами
             passed = (datetime.now(timezone.utc) - t.last_updated_time).total_seconds()
             if 0 <= passed <= duration:  # браузер может не сообщать время обновления: тогда разница бессмысленна
                 pos += passed

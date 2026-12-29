@@ -271,6 +271,16 @@ class IslandPage(QWidget):
         self.streams.toggled.connect(lambda on: self.put("on_streams", bool(on)))
         row = self.add_row(grid, row, tr("Видно в стримах"), self.streams,
                            tr("Остров виден при показе всего экрана. Стекло использует окно под островом или обои."))
+        from PySide6.QtGui import QGuiApplication
+        mon_opts = [("primary", tr("Главный")), ("cursor", tr("За мышью"))]
+        screens = QGuiApplication.screens()
+        if len(screens) > 1:
+            for idx in range(min(4, len(screens))):
+                mon_opts.append((str(idx), f"#{idx + 1}"))
+        self.monitor = Segmented(mon_opts, "primary")
+        self.monitor.changed.connect(lambda name: self.put("monitor", name))
+        row = self.add_row(grid, row, tr("Монитор"), self.monitor,
+                           tr("На каком экране показывать остров: главный, следовать за курсором или конкретный монитор."))
         lay.addWidget(card)
 
         # ---- стекло
@@ -317,6 +327,7 @@ class IslandPage(QWidget):
                 ("notifications", tr("Уведомления"), tr("Telegram, Discord и другие: от кого и первая строка.")),
                 ("privacy", tr("Микрофон"), tr("Оранжевая точка, пока какая-то программа пишет с микрофона.")),
                 ("layout_toast", tr("Раскладка"), tr("Короткое «RU · Русский», когда меняешь язык ввода.")),
+                ("battery_toast", tr("Батарея"), tr("Уведомление при подключении зарядки, отключении и низком заряде (20% / 10%).")),
                 ("hoversage_drop", tr("AI-лимиты"), tr("Капля Hoversage справа от острова: клик открывает живые лимиты и токены.")),
                 ("quota_alerts", tr("Сигналы лимитов"), tr("Уведомление на острове, когда AI-провайдер подходит к лимиту или упирается в него."))):
             sw = Switch()
@@ -434,6 +445,9 @@ class IslandPage(QWidget):
             self.font_value.setText(f"{fs}%")
             self.lang.set_quiet(data.get("lang") or "auto")
             self.streams.set_quiet(bool(data.get("on_streams", True)))
+            mon = str(data.get("monitor") or "primary").lower()
+            valid_mons = {k for k, _ in getattr(self.monitor, "options", [])}
+            self.monitor.set_quiet(mon if mon in valid_mons else "primary")
             self.follow.set_quiet(follow)
             self.acrylic.set_quiet(bool(look["acrylic"]))
             for key, (slider, value, unit) in self.sliders.items():

@@ -10,8 +10,8 @@
 [Setup]
 AppId={{041097B1-ED58-4172-96FC-18825ED2F628}
 AppName=Liquid Desktop Scoob
-AppVersion=0.5.0 ({#Build})
-AppVerName=Liquid Desktop Scoob 0.5.0
+AppVersion=0.6.0 ({#Build})
+AppVerName=Liquid Desktop Scoob 0.6.0
 AppPublisher=sscoob
 AppPublisherURL=https://github.com/sscoob/liquid-desktop-scoob
 AppCopyright=(c) 2026 Hirtou - https://github.com/Hirtou

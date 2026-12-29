@@ -279,6 +279,7 @@ def main():
     tray.setContextMenu(menu)
     tray.activated.connect(lambda reason: island.open_settings() if reason == QSystemTrayIcon.Trigger else None)
     tray.show()
+    island.tray = tray
     import ctypes
     ctypes.windll.kernel32.GetTickCount64.restype = ctypes.c_ulonglong
     if ctypes.windll.kernel32.GetTickCount64() < 300000:

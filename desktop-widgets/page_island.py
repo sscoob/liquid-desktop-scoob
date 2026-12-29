@@ -24,6 +24,7 @@ QMAX = 16777215  # QWIDGETSIZE_MAX: снять старую фиксирован
 # цвета плиток в списке (верх, низ градиента)
 TILES = {"calls": ("#4CD964", "#1FA34A"), "notifications": ("#5AB8FF", "#2C7BEA"),
          "privacy": ("#FFA24C", "#F2742D"), "layout_toast": ("#8A6CFF", "#5B3FE0"),
+         "battery_toast": ("#34D399", "#059669"),
          "hoversage_drop": ("#10E88A", "#059669"), "quota_alerts": ("#FB7185", "#E11D48"),
          "agents": ("#C084FC", "#5B3FD6"), "codex": ("#4B5263", "#262A36"), "antigravity": ("#5ED39B", "#22A06B")}
 
@@ -106,8 +107,21 @@ def g_target(p, r, color):
     p.drawEllipse(c, rad * 0.38, rad * 0.38)
 
 
+def g_battery(p, r, color):
+    """Battery emblem for power toast tile."""
+    x, y, w, h = r.left(), r.top(), r.width(), r.height()
+    body = QRectF(x + w * 0.16, y + h * 0.30, w * 0.60, h * 0.40)
+    p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(color, w * 0.07))
+    p.drawRoundedRect(body, w * 0.08, w * 0.08)
+    p.setPen(Qt.NoPen)
+    p.setBrush(color)
+    p.drawRoundedRect(QRectF(body.right() + w * 0.04, y + h * 0.41, w * 0.08, h * 0.18), w * 0.03, w * 0.03)
+    p.drawRoundedRect(body.adjusted(w * 0.08, h * 0.09, -w * 0.18, -h * 0.09), w * 0.03, w * 0.03)
+
+
 GLYPHS = {"calls": g_phone, "notifications": g_bell, "privacy": g_mic, "layout_toast": g_keys,
-          "hoversage_drop": g_target, "quota_alerts": g_target,
+          "battery_toast": g_battery, "hoversage_drop": g_target, "quota_alerts": g_target,
           "agents": g_spark, "codex": g_spark, "antigravity": g_spark}
 
 
@@ -255,7 +269,7 @@ class IslandScene(Stage):
         p.setClipPath(edge)
         p.fillRect(QRectF(rect.left(), rect.top(), rect.width(), 6), QColor(0, 0, 0, 60) if dark else QColor(255, 255, 255, 120))
         p.restore()
-        if self.key in ("hoversage_drop", "quota_alerts"):
+        if self.key in ("hoversage_drop", "quota_alerts", "battery_toast"):
             self._paint_hoversage_preview(p, rect, dark, isl)
             return
         sizes = _previews().get(self.key, {})
@@ -295,6 +309,34 @@ class IslandScene(Stage):
         opacity = (1.0 if self.shown else 0.4) * (1.0 if self.item_on else 0.45)
         p.save()
         p.setOpacity(opacity)
+        if self.key == "battery_toast":
+            r = QRectF(rect.center().x() - 144, rect.center().y() - 22, 288, 38)
+            self.capsule(p, r, isl)
+            acc = QColor("#30d158")
+            body = QRectF(r.left() + 14, r.center().y() - 7.5, 24, 15)
+            p.setPen(QPen(fg, 1.4))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(body, 4, 4)
+            p.setPen(Qt.NoPen)
+            p.setBrush(fg)
+            p.drawRoundedRect(QRectF(body.right() + 1.2, r.center().y() - 3, 2.4, 6), 1.1, 1.1)
+            p.setBrush(acc)
+            p.drawRoundedRect(body.adjusted(2.5, 2.5, -5.5, -2.5), 2, 2)
+            f = QFont("Segoe UI Semibold")
+            f.setPixelSize(13)
+            p.setFont(f)
+            p.setPen(fg)
+            p.drawText(QRectF(r.left() + 50, r.top(), 170, r.height()), Qt.AlignLeft | Qt.AlignVCenter, tr("Зарядка"))
+            f2 = QFont("Bahnschrift SemiBold")
+            f2.setPixelSize(14)
+            p.setFont(f2)
+            p.setPen(acc.lighter(115) if isl else acc.darker(155))
+            p.drawText(QRectF(r.right() - 58, r.top(), 44, r.height()), Qt.AlignRight | Qt.AlignVCenter, "84%")
+            p.restore()
+            p.setFont(self.f_small)
+            p.setPen(cap)
+            p.drawText(QRectF(r.left(), r.bottom() + 14, r.width(), 18), Qt.AlignCenter, tr("Так выглядит на острове"))
+            return
         if self.key == "quota_alerts":
             r = QRectF(rect.center().x() - 180, rect.center().y() - 24, 360, 40)
             self.capsule(p, r, isl)
@@ -406,6 +448,7 @@ class IslandPane(IslandPage):
                 ("notifications", tr("Уведомления"), tr("От кого и первая строка")),
                 ("privacy", tr("Микрофон"), tr("Точка, пока он пишет")),
                 ("layout_toast", tr("Раскладка"), tr("Когда меняешь язык ввода")),
+                ("battery_toast", tr("Батарея"), tr("Зарядка и низкий заряд")),
                 ("hoversage_drop", tr("AI-лимиты"), tr("Капля Hoversage справа")),
                 ("quota_alerts", tr("Сигналы лимитов"), tr("Когда AI близок к лимиту"))):
             sw = self.shows[key]
@@ -471,6 +514,7 @@ class IslandPane(IslandPage):
         v.addWidget(option_row(tr("Всегда показывать"), self.shows["always"], tip=self.shows["always"].toolTip()))
         v.addWidget(option_row(tr("Линия"), self.line, tip=self.line.toolTip()))
         v.addWidget(option_row(tr("Видно в стримах"), self.streams, tip=self.streams.toolTip()))
+        v.addWidget(self.stack_row(tr("Монитор"), self.monitor))
         lay.addWidget(card)
 
         card, v = options_card(tr("Стекло"))

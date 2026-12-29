@@ -40,11 +40,11 @@ from functools import lru_cache
 import numpy as np
 from PySide6.QtCore import (QEasingCurve, QEvent, QObject, QPoint, QPointF, QProcess, QPropertyAnimation, QRectF, Qt,
                             QTimer, Signal)
-from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetricsF, QGuiApplication, QIcon, QLinearGradient, QPainter,
-                           QImage, QPainterPath, QPen, QPixmap)
+from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetricsF, QGuiApplication, QIcon, QKeySequence,
+                           QLinearGradient, QPainter, QImage, QPainterPath, QPen, QPixmap)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QFrame, QGridLayout,
-                               QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+                               QHBoxLayout, QInputDialog, QKeySequenceEdit, QLabel, QLineEdit,
                                QMenu, QScrollArea, QSlider, QStackedWidget, QSystemTrayIcon, QVBoxLayout,
                                QWidget)
 
@@ -1523,13 +1523,14 @@ class Catalog(DesktopWidget):
         "autostart_both", "autostart_widgets", "autostart", "autostart_island",
         "game_pause", "on_shots", "streams_auto", "lang", "theme_all", "acrylic",
         "boost", "boost_warn", "glass_labels", "settings_page", "settings_stage",
+        "lock_switch", "zen_hotkey_edit",
     })
     _UI_ATTRS = frozenset({
         "pages", "section_bar", "update_btn", "title_label", "sub_label",
         "gear_btn", "max_btn", "stack", "stage", "pick_title", "pick_chip",
         "pick_desc", "facts", "btn_add", "btn_where", "btn_remove", "btn_set",
         "opts_box", "opts_lay", "strip_box", "strip_lay", "rows", "list_box",
-        "list_lay", "list_scroll", "search", "picked", "preview_timer",
+        "list_lay", "list_scroll", "search", "list_filter", "picked", "preview_timer",
         "build_queue", "build_timer", "scroll_rest",
     })
 
@@ -1603,6 +1604,55 @@ class Catalog(DesktopWidget):
                         applog.error("main.Catalog.copies", _err)
                         self.instances.pop(cls.key, None)
         self.shadow_ready.connect(self.on_shadow)
+        self._recovering = False
+        self.zen_hotkey = ""
+        self.zen_hotkey_ok = False
+        self.apply_zen_hotkey()
+
+    ZEN_HOTKEY_ID = 7
+
+    def apply_zen_hotkey(self, text=None):
+        """Register or unregister the global Zen Mode hotkey (hide/restore all widgets)."""
+        app_cfg = config.section("app")
+        if text is None:
+            text = app_cfg.get("zen_hotkey", "ctrl+alt+w")
+        text = (text or "").strip().lower()
+        self.zen_hotkey = text
+        if not text:
+            glass.unregister_hotkey(int(self.winId()), self.ZEN_HOTKEY_ID)
+            self.zen_hotkey_ok = True
+            return True
+        self.zen_hotkey_ok = glass.register_hotkey(int(self.winId()), self.ZEN_HOTKEY_ID, text)
+        return self.zen_hotkey_ok
+
+    def put_zen_hotkey(self):
+        ed = getattr(self, "zen_hotkey_edit", None)
+        if ed is None:
+            return
+        text = ed.keySequence().toString(QKeySequence.PortableText).lower().replace("meta", "win")
+        if not text:
+            config.section("app")["zen_hotkey"] = ""
+            config.save()
+            self.apply_zen_hotkey("")
+            ed.clearFocus()
+            return
+        if glass.parse_hotkey(text) is not None:
+            config.section("app")["zen_hotkey"] = text
+            config.save()
+            self.apply_zen_hotkey(text)
+        else:
+            saved = (config.section("app").get("zen_hotkey", "ctrl+alt+w") or "").replace("win", "meta")
+            ed.setKeySequence(QKeySequence(saved))
+        ed.clearFocus()
+
+    def recover_display(self):
+        """Recover widgets & tray cleanly after Explorer restart, GPU driver reset, display change, or wake."""
+        self._recovering = False
+        glass.reset_caches()
+        self.refresh_widgets()
+        if self.tray is not None:
+            self.tray.hide()
+            self.tray.show()
 
     def _ensure_mods(self):
         if self._mods_loaded:
@@ -1843,7 +1893,18 @@ class Catalog(DesktopWidget):
             sw = Switch()
             sw.set_quiet(bool(app.get(key, default)))
             sw.toggled.connect(lambda on, k=key: self.set_app_flag(k, on))
+            if key == "locked":
+                self.lock_switch = sw
             r = add(grid, r, text, sw, tip, note)
+        self.zen_hotkey_edit = QKeySequenceEdit()
+        self.zen_hotkey_edit.setMaximumSequenceLength(1)
+        self.zen_hotkey_edit.setFixedWidth(148)
+        saved_zen = (app.get("zen_hotkey", "ctrl+alt+w") or "").lower().replace("win", "meta")
+        self.zen_hotkey_edit.setKeySequence(QKeySequence(saved_zen))
+        self.zen_hotkey_edit.editingFinished.connect(self.put_zen_hotkey)
+        r = add(grid, r, tr("Клавиша дзен-режима"), self.zen_hotkey_edit,
+                tr("Спрятать или вернуть все виджеты разом из любой программы (по умолчанию Ctrl+Alt+W)."),
+                tr("Спрятать / вернуть все виджеты (Ctrl+Alt+W)"))
         refresh_btn = PillButton(tr("Обновить виджеты"))
         refresh_btn.clicked.connect(self.refresh_widgets)
         r = add(grid, r, tr("Съехали или зависли"), refresh_btn,
@@ -1982,6 +2043,13 @@ class Catalog(DesktopWidget):
 
     def nativeEvent(self, event_type, message):
         msg = ctypes.wintypes.MSG.from_address(int(message))
+        if event_type == b"windows_generic_MSG":
+            if glass.is_hotkey(message, self.ZEN_HOTKEY_ID):
+                self.toggle_zen()
+                return True, 0
+            if glass.is_display_recovery(message) and not self._recovering:
+                self._recovering = True
+                QTimer.singleShot(250, self.recover_display)
         if msg.message == 0x0083 and msg.wParam:  # WM_NCCALCSIZE: рамку не рисуем — всё окно наше
             if ctypes.windll.user32.IsZoomed(msg.hWnd):
                 r = ctypes.wintypes.RECT.from_address(msg.lParam)
@@ -2806,6 +2874,9 @@ class Catalog(DesktopWidget):
         self.search.setFixedWidth(262)
         self.search.textChanged.connect(self.filter_list)
         left.addWidget(self.search)
+        self.list_filter = Segmented([("all", tr("Все")), ("on", tr("На столе"))], "all")
+        self.list_filter.changed.connect(lambda _v: self.filter_list(self.search.text()))
+        left.addWidget(self.list_filter, 0, Qt.AlignLeft)
         # слева — список по группам
         self.list_box = QWidget()
         self.list_lay = QVBoxLayout(self.list_box)
@@ -3029,6 +3100,8 @@ class Catalog(DesktopWidget):
                 row.update()
         for head, name, items in self.group_heads:  # «3 / 11»: на столе из группы
             head.set_counts(sum(1 for c in items if self.rows[c.key].on), len(items))
+        if getattr(self, "list_filter", None) is not None and self.list_filter.current == "on":
+            self.filter_list(self.search.text())
         cls = self.picked
         on = self.is_on(cls)
         inst = self.instances.get(cls.key)
@@ -3053,12 +3126,15 @@ class Catalog(DesktopWidget):
             self.fill_options(cls, inst)
 
     def filter_list(self, text):
-        """Поиск по названию и описанию; группы без совпадений прячутся целиком."""
+        """Поиск по названию и описанию + фильтр «На столе»; группы без совпадений прячутся целиком."""
         q = text.strip().casefold().replace("ё", "е")
+        only_on = getattr(self, "list_filter", None) is not None and self.list_filter.current == "on"
         for head, name, items in getattr(self, "group_heads", []):
             any_shown = False
             for c in items:
-                hit = not q or q in f"{c.title} {c.description}".casefold().replace("ё", "е")
+                hit = (not q or q in f"{c.title} {c.description}".casefold().replace("ё", "е"))
+                if only_on:
+                    hit = hit and self.is_on(c)
                 self.rows[c.key].setVisible(hit)
                 any_shown |= hit
             head.setVisible(any_shown)
@@ -3314,6 +3390,10 @@ class Catalog(DesktopWidget):
 
     def quit(self):
         self.quitting = True
+        try:
+            glass.unregister_hotkey(int(self.winId()), self.ZEN_HOTKEY_ID)
+        except Exception:
+            pass
         QApplication.quit()
 
 
@@ -3404,6 +3484,55 @@ class SetWindow(DesktopWidget):
         self.setWindowTitle(self.TEXTS[base][0])
         self.setWindowIcon(make_icon())
         self.shadow_ready.connect(self.on_shadow)
+        self._recovering = False
+        self.zen_hotkey = ""
+        self.zen_hotkey_ok = False
+        self.apply_zen_hotkey()
+
+    ZEN_HOTKEY_ID = 7
+
+    def apply_zen_hotkey(self, text=None):
+        """Register or unregister the global Zen Mode hotkey (hide/restore all widgets)."""
+        app_cfg = config.section("app")
+        if text is None:
+            text = app_cfg.get("zen_hotkey", "ctrl+alt+w")
+        text = (text or "").strip().lower()
+        self.zen_hotkey = text
+        if not text:
+            glass.unregister_hotkey(int(self.winId()), self.ZEN_HOTKEY_ID)
+            self.zen_hotkey_ok = True
+            return True
+        self.zen_hotkey_ok = glass.register_hotkey(int(self.winId()), self.ZEN_HOTKEY_ID, text)
+        return self.zen_hotkey_ok
+
+    def put_zen_hotkey(self):
+        ed = getattr(self, "zen_hotkey_edit", None)
+        if ed is None:
+            return
+        text = ed.keySequence().toString(QKeySequence.PortableText).lower().replace("meta", "win")
+        if not text:
+            config.section("app")["zen_hotkey"] = ""
+            config.save()
+            self.apply_zen_hotkey("")
+            ed.clearFocus()
+            return
+        if glass.parse_hotkey(text) is not None:
+            config.section("app")["zen_hotkey"] = text
+            config.save()
+            self.apply_zen_hotkey(text)
+        else:
+            saved = (config.section("app").get("zen_hotkey", "ctrl+alt+w") or "").replace("win", "meta")
+            ed.setKeySequence(QKeySequence(saved))
+        ed.clearFocus()
+
+    def recover_display(self):
+        """Recover widgets & tray cleanly after Explorer restart, GPU driver reset, display change, or wake."""
+        self._recovering = False
+        glass.reset_caches()
+        self.refresh_widgets()
+        if self.tray is not None:
+            self.tray.hide()
+            self.tray.show()
         self.cards = {}
         lay = QVBoxLayout(self)
         lay.setContentsMargins(22, 18, 18, 22)
@@ -3883,10 +4012,20 @@ def main():
     layouts_sub = menu.addMenu(tr("Раскладки"))
     layouts_sub.aboutToShow.connect(lambda: catalog.populate_layouts_menu(layouts_sub))
     zen_act = menu.addAction(tr("Скрыть все виджеты"), catalog.toggle_zen)
+    lock_act = menu.addAction(tr("Закрепить виджеты"))
+    lock_act.setCheckable(True)
+    def _toggle_lock(checked):
+        catalog.set_app_flag("locked", checked)
+        if catalog._ui_built and getattr(catalog, "lock_switch", None) is not None:
+            catalog.lock_switch.set_quiet(bool(checked))
+    lock_act.triggered.connect(_toggle_lock)
     def _sync_zen():
         menu.setStyleSheet(core.menu_style(bool(catalog.dark)))
-        zen_act.setText(tr("Вернуть виджеты") if catalog.zen_active() else tr("Скрыть все виджеты"))
+        hk = (config.section("app").get("zen_hotkey", "ctrl+alt+w") or "").upper()
+        suffix = f" ({hk})" if hk else ""
+        zen_act.setText((tr("Вернуть виджеты") if catalog.zen_active() else tr("Скрыть все виджеты")) + suffix)
         zen_act.setEnabled(bool(catalog.instances) or catalog.zen_active())
+        lock_act.setChecked(bool(config.section("app").get("locked", False)))
     menu.aboutToShow.connect(_sync_zen)
     menu.addAction(tr("Обновить виджеты"), catalog.refresh_widgets)
     menu.addSeparator()

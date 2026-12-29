@@ -519,7 +519,8 @@ def window_rect(hwnd):
 
 SHELL = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow",
          "TopLevelWindowForOverflowXamlIsland", "XamlExplorerHostIslandWindow", "Windows.UI.Core.CoreWindow",
-         "ForegroundStaging", "MultitaskingViewFrame", "CEF-OSC-WIDGET", "SteamOverlayWindow"}
+         "ForegroundStaging", "MultitaskingViewFrame", "XamlWindow", "Shell_InputSwitchTopLevelWindow",
+         "ControlCenterWindow", "CEF-OSC-WIDGET", "SteamOverlayWindow"}
 
 
 # «Видно в стримах» — «Только пока открыт OBS»: программы для стримов и записи экрана
@@ -674,6 +675,41 @@ def is_hotkey(message, ident):
     """Сообщение Windows (из nativeEvent) — наша горячая клавиша?"""
     msg = wt.MSG.from_address(int(message))
     return msg.message == WM_HOTKEY and msg.wParam == ident
+
+
+user32.RegisterWindowMessageW.argtypes = [wt.LPCWSTR]
+user32.RegisterWindowMessageW.restype = wt.UINT
+TASKBAR_CREATED_MSG = int(user32.RegisterWindowMessageW("TaskbarCreated"))
+WM_DISPLAYCHANGE = 0x007E
+WM_DWMCOMPOSITIONCHANGED = 0x031E
+WM_POWERBROADCAST = 0x0218
+PBT_RESUME_CODES = (0x0007, 0x0012)  # PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC
+
+
+def is_display_recovery(message):
+    """True when Explorer restarts (TaskbarCreated), GPU/display resets, DWM restarts, or PC wakes."""
+    msg = wt.MSG.from_address(int(message))
+    m = msg.message
+    if m in (WM_DISPLAYCHANGE, WM_DWMCOMPOSITIONCHANGED):
+        return True
+    if TASKBAR_CREATED_MSG and m == TASKBAR_CREATED_MSG:
+        return True
+    return m == WM_POWERBROADCAST and msg.wParam in PBT_RESUME_CODES
+
+
+def reset_caches():
+    """Drop cached GDI DIB / desktop / wallpaper strips after display or GPU driver recovery."""
+    with _PRINT_LOCK:
+        if _PRINT_DIB["mdc"]:
+            try:
+                gdi32.SelectObject(_PRINT_DIB["mdc"], _PRINT_DIB["old"])
+                gdi32.DeleteObject(_PRINT_DIB["bmp"])
+                gdi32.DeleteDC(_PRINT_DIB["mdc"])
+            except Exception:
+                pass
+            _PRINT_DIB.update(size=None, mdc=None, bmp=None, old=None, view=None)
+    _DESK.update(at=0.0, arr=None, org=(0, 0))
+    _WALL.update(key=None, img=None, strip_key=None, strip=None, check=0.0)
 
 
 # ---------- события окон: открылось, закрылось, сдвинулось, стало активным ----------

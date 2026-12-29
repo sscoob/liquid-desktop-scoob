@@ -5,8 +5,8 @@ from lang import tr
 import threading
 import time
 
-from PySide6.QtCore import QRectF, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtCore import QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPen, QRadialGradient
 
 from core import DesktopWidget, config, grid
 from widgets import kit
@@ -126,7 +126,13 @@ class AirWidget(DesktopWidget):
 
     def paintEvent(self, event):
         super().paintEvent(event)  # стекло
-        p = QPainter(self)
+        d = self.data
+        place = config.section("weather").get("city") or getattr(self, "found_city", "") or tr("не выбрано")
+        key = (d.get("european_aqi"), d.get("pm2_5"), d.get("pm10"), d.get("nitrogen_dioxide"),
+               self.error, place, self.shape())
+        self.paint_layer(key, self._content)
+
+    def _content(self, p):
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         r = QRectF(self.card())
         fg, dim, track = kit.ink(self)
@@ -135,21 +141,38 @@ class AirWidget(DesktopWidget):
         aqi = d.get("european_aqi")
         name, color = level(aqi) if aqi is not None else (tr("нет данных"), kit.GRAY)
         c, R, tile = kit.ring_tile(r)
-        kit.ring(p, c, R, (aqi or 0) / 100, color, track)
+        # Subtle atmospheric halo behind AQI gauge
+        glow = QRadialGradient(c, R * 1.35)
+        gc = QColor(color)
+        gc.setAlpha(48 if dark else 34)
+        glow.setColorAt(0.0, gc)
+        glow.setColorAt(1.0, QColor(color.red(), color.green(), color.blue(), 0))
+        p.setPen(Qt.NoPen)
+        p.setBrush(glow)
+        p.drawEllipse(c, R * 1.25, R * 1.25)
+        kit.ring(p, c, R, (aqi or 0) / 100, color, track, color2=color.lighter(132))
         kit.ring_label(p, c, R, "—" if aqi is None else f"{aqi:.0f}", "AQI", fg, dim)
         if self.shape() == "ring":
             return
-        x = tile.right() + 16
+        x = tile.right() + 14
         w = r.right() - 16 - x
         cw = kit.chip(p, r, name, color, dark)
-        kit.text(p, QRectF(x, r.top() + 14, w - cw - 6, 22), tr("Воздух"), fg, 16, "Segoe UI Semibold", elide=True)
+        kit.text(p, QRectF(x, r.top() + 14, max(40.0, w - cw - 6), 22), tr("Воздух"), fg, 16, "Segoe UI Semibold", elide=True)
         place = config.section("weather").get("city") or getattr(self, "found_city", "") or tr("не выбрано")
-        kit.text(p, QRectF(x, r.top() + 40, w, 18), self.error or place, kit.RED if self.error else fg, 13, "Segoe UI Semibold", elide=True)
-        col = w / 3
+        kit.text(p, QRectF(x, r.top() + 39, w, 18), self.error or place, kit.RED if self.error else fg, 13, "Segoe UI Semibold", elide=True)
+        kit.text(p, QRectF(x, r.top() + 57, w, 14), tr("мкг/м³, модель Open-Meteo"), dim, 10, elide=True)
+        gap = 6.0
+        col = (w - gap * 2) / 3.0
         rows = (("pm2_5", "PM2.5"), ("pm10", "PM10"), ("nitrogen_dioxide", "NO₂"))
+        pill_bg = QColor(255, 255, 255, 16 if dark else 96)
+        pill_rim = QColor(255, 255, 255, 26 if dark else 130)
         for i, (k, label) in enumerate(rows):
             value = d.get(k)
-            cx = x + i * col
-            kit.text(p, QRectF(cx, r.bottom() - 56, col, 26), "—" if value is None else f"{value:.0f}", fg, 22, "Bahnschrift SemiBold")
-            kit.text(p, QRectF(cx, r.bottom() - 30, col, 14), label, dim, 11)
-        kit.text(p, QRectF(x, r.top() + 60, w, 16), tr("мкг/м³, модель Open-Meteo"), dim, 11, elide=True)
+            pill = QRectF(x + i * (col + gap), r.bottom() - 56, col, 42)
+            p.setPen(QPen(pill_rim, 1))
+            p.setBrush(pill_bg)
+            p.drawRoundedRect(pill, 10, 10)
+            kit.text(p, QRectF(pill.left(), pill.top() + 3, pill.width(), 22),
+                     "—" if value is None else f"{value:.0f}", fg, 19, "Bahnschrift SemiBold", Qt.AlignCenter)
+            kit.text(p, QRectF(pill.left(), pill.bottom() - 16, pill.width(), 13),
+                     label, dim, 10, "Segoe UI Semibold", Qt.AlignCenter)
