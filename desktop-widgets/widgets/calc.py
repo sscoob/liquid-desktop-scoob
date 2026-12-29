@@ -2,9 +2,11 @@
 Десятичный знак — по языку: «,» по-русски, «.» по-английски."""
 from lang import LANG, tr
 from decimal import Decimal, DivisionByZero, InvalidOperation, Overflow, getcontext
+import time
 
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QPainter
+from PySide6.QtCore import QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtWidgets import QApplication
 
 from core import DesktopWidget, grid
 from widgets import kit
@@ -128,38 +130,92 @@ class CalcWidget(DesktopWidget):
         super().__init__(**kw)
         self.apply_shape()
         self.setFocusPolicy(Qt.ClickFocus)
+        self.setMouseTracking(True)
         self.calc = Calculator()
         self.rects = {}
+        self.screen_rect = QRectF()
+        self._hover_key = None
+        self._hover_screen = False
+        self._pressed_key = None
+        self._copied_at = 0.0
+
+    def mouseMoveEvent(self, event):
+        super().mouseMoveEvent(event)
+        pos = event.position() / self.scale()
+        hk = next((k for k, rect in self.rects.items() if rect.contains(pos)), None)
+        hs = bool(self.screen_rect.contains(pos))
+        if hk != self._hover_key or hs != self._hover_screen:
+            self._hover_key, self._hover_screen = hk, hs
+            self.setCursor(Qt.PointingHandCursor if (hk is not None or hs) else Qt.ArrowCursor)
+            self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if self._hover_key is not None or self._hover_screen:
+            self._hover_key, self._hover_screen = None, False
+            self.setCursor(Qt.ArrowCursor)
+            self.update()
+
+    def _clear_press(self):
+        self._pressed_key = None
+        self.update()
 
     def click(self, pos):
         self.setFocus()
+        if self.screen_rect.contains(pos) and not self.calc.error:
+            QApplication.clipboard().setText(self.calc.screen)
+            self._copied_at = time.time()
+            self.update()
+            QTimer.singleShot(1400, self, self.update)
+            return True
         for key, rect in self.rects.items():
             if rect.contains(pos):
+                self._pressed_key = key
                 self.calc.press(key)
                 self.update()
+                QTimer.singleShot(120, self, self._clear_press)
                 return True
         return False
 
     def keyPressEvent(self, event):
         key = TYPED.get(event.key()) or (event.text() if event.text().isdigit() else None)
         if key:
+            self._pressed_key = key
             self.calc.press(key)
             self.update()
+            QTimer.singleShot(120, self, self._clear_press)
         else:
             super().keyPressEvent(event)
 
     def paintEvent(self, event):
         super().paintEvent(event)  # стекло
-        p = QPainter(self)
+        copied = (time.time() - self._copied_at) < 1.35
+        key = (self.calc.screen, self.calc.history, self.calc.op,
+               self._hover_key, self._hover_screen, self._pressed_key, copied)
+        self.paint_layer(key, self._content)
+
+    def _content(self, p):
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         r = QRectF(self.card()).adjusted(14, 12, -14, -14)
         fg, dim, track = kit.ink(self)
         dark = bool(self.dark)
-        kit.text(p, QRectF(r.left() + 4, r.top(), r.width() - 8, 20), self.calc.history, dim, 13,
+        copied = (time.time() - self._copied_at) < 1.35
+        # Glass display well (click to copy result)
+        self.screen_rect = QRectF(r.left(), r.top(), r.width(), 64)
+        rim_c = QColor(kit.GREEN.red(), kit.GREEN.green(), kit.GREEN.blue(), 150) if copied else (
+            QColor(255, 255, 255, 52 if self._hover_screen else 24) if dark else QColor(20, 24, 40, 40 if self._hover_screen else 22))
+        bg_c = QColor(255, 255, 255, 22 if self._hover_screen else 14) if dark else QColor(255, 255, 255, 130 if self._hover_screen else 92)
+        p.setPen(QPen(rim_c, 1))
+        p.setBrush(bg_c)
+        p.drawRoundedRect(self.screen_rect, 12, 12)
+        if copied:
+            kit.text(p, QRectF(r.left() + 10, r.top() + 5, 90, 16), tr("скопировано"),
+                     kit.GREEN.lighter(120) if dark else kit.GREEN.darker(150), 10, "Segoe UI Semibold")
+        kit.text(p, QRectF(r.left() + 10, r.top() + 4, r.width() - 20, 18), self.calc.history, dim, 12,
                  align=Qt.AlignRight | Qt.AlignVCenter, elide=True)
         value = self.calc.screen
-        size = 40 if len(value) <= 13 else 30 if len(value) <= 18 else 22
-        kit.text(p, QRectF(r.left() + 4, r.top() + 18, r.width() - 8, 48), value, fg, size, "Bahnschrift SemiBold",
+        size = 36 if len(value) <= 13 else 28 if len(value) <= 18 else 21
+        kit.text(p, QRectF(r.left() + 10, r.top() + 20, r.width() - 20, 42), value, fg, size, "Bahnschrift SemiBold",
                  Qt.AlignRight | Qt.AlignVCenter)
         top = r.top() + 72
         gap = 8
@@ -169,11 +225,17 @@ class CalcWidget(DesktopWidget):
         for i, key in enumerate(KEYS):
             rect = QRectF(r.left() + (i % 4) * (kw + gap), top + (i // 4) * (kh + gap), kw, kh)
             self.rects[key] = rect
+            draw_r = rect.adjusted(1.5, 1.5, -1.5, -1.5) if key == self._pressed_key else rect
+            if key == self._hover_key and key != self._pressed_key:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(255, 255, 255, 22 if dark else 70))
+                p.drawRoundedRect(draw_r.adjusted(-1, -1, 1, 1), min(draw_r.width(), draw_r.height()) / 2,
+                                  min(draw_r.width(), draw_r.height()) / 2)
             if key == "=":
-                kit.button(p, rect, key, fg, dark, kit.ACCENT, 20)
-            elif key in OPS:  # действия — стеклянные с синей подписью, как чип, а не оранжевые
-                kit.button(p, rect, key, fg, dark, None, 20, tint=kit.ACCENT)
+                kit.button(p, draw_r, key, fg, dark, kit.ACCENT, 20)
+            elif key in OPS:
+                kit.button(p, draw_r, key, fg, dark, None, 20, tint=kit.ACCENT)
             elif key in ("C", "±", "%", "⌫"):
-                kit.button(p, rect, key, dim, dark, None, 17)
+                kit.button(p, draw_r, key, dim, dark, None, 17)
             else:
-                kit.button(p, rect, DEC if key == "," else key, fg, dark, None, 17)
+                kit.button(p, draw_r, DEC if key == "," else key, fg, dark, None, 17)

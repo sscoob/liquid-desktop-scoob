@@ -4,13 +4,14 @@ from lang import tr
 import ctypes
 import math
 
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen
 
 from core import DesktopWidget, grid, open_uri
 
-BUTTONS = [("lock", tr("Блок"), "#2f6bff"), ("screen", tr("Экран"), "#3c4a63"), ("snip", tr("Ножницы"), "#e5486b"),
-           ("bin", tr("Корзина"), "#16a3c9"), ("settings", tr("Параметры"), "#6b7280")]
+BUTTONS = [("lock", tr("Блок"), "#4f8cff", "#2355e0"), ("screen", tr("Экран"), "#556480", "#2c3548"),
+           ("snip", tr("Ножницы"), "#ff6b8b", "#d63056"), ("bin", tr("Корзина"), "#38bdf8", "#0e87b5"),
+           ("settings", tr("Параметры"), "#8a93a6", "#505766")]
 
 
 def do(action):
@@ -36,24 +37,52 @@ class QuickWidget(DesktopWidget):
     def __init__(self, **kw):
         super().__init__(**kw)
         self.apply_shape()
+        self.setMouseTracking(True)
         self.buttons = {}
+        self._hover_name = None
+        self._pressed_name = None
+
+    def mouseMoveEvent(self, event):
+        super().mouseMoveEvent(event)
+        pos = event.position() / self.scale()
+        hn = next((n for n, rect in self.buttons.items() if rect.contains(pos)), None)
+        if hn != self._hover_name:
+            self._hover_name = hn
+            self.setCursor(Qt.PointingHandCursor if hn is not None else Qt.ArrowCursor)
+            self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if self._hover_name is not None:
+            self._hover_name = None
+            self.setCursor(Qt.ArrowCursor)
+            self.update()
+
+    def _release(self):
+        self._pressed_name = None
+        self.update()
 
     def click(self, pos):
         for name, rect in self.buttons.items():
             if rect.contains(pos):
+                self._pressed_name = name
+                self.update()
+                QTimer.singleShot(150, self, self._release)
                 do(name)
                 return True
         return False
 
     def paintEvent(self, event):
         super().paintEvent(event)  # стекло
-        p = QPainter(self)
+        self.paint_layer((self._hover_name, self._pressed_name), self._content)
+
+    def _content(self, p):
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         r = QRectF(self.card()).adjusted(16, 14, -16, -14)
         dark = bool(self.dark)
         fg = QColor("#ededf0") if dark else QColor("#151517")
         dim = QColor(fg)
-        dim.setAlpha(150)
+        dim.setAlpha(155)
         head = QFont("Segoe UI Semibold")
         head.setPixelSize(15)
         p.setFont(head)
@@ -62,23 +91,46 @@ class QuickWidget(DesktopWidget):
         col = r.width() / len(BUTTONS)
         side = min(col - 10, 52)
         label = QFont("Segoe UI")
-        size = 11  # подписи не налезают друг на друга: самая длинная («Параметры») — в свою колонку
+        size = 11
         label.setPixelSize(size)
-        while size > 7 and max(QFontMetricsF(label).horizontalAdvance(t) for _, t, _ in BUTTONS) > col - 6:
+        while size > 7 and max(QFontMetricsF(label).horizontalAdvance(t) for _, t, _, _ in BUTTONS) > col - 6:
             size -= 1
             label.setPixelSize(size)
         self.buttons = {}
-        for i, (name, text, color) in enumerate(BUTTONS):
+        for i, (name, text, c1, c2) in enumerate(BUTTONS):
             cx = r.left() + col * i + col / 2
-            top = r.top() + 22 + (r.height() - 22 - side - 20) / 2  # ряд — посередине под заголовком
+            top = r.top() + 22 + (r.height() - 22 - side - 20) / 2
             tile = QRectF(cx - side / 2, top, side, side)
             self.buttons[name] = tile.adjusted(-4, -4, 4, 22)
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(color))
-            p.drawRoundedRect(tile, side * 0.28, side * 0.28)
-            self._glyph(p, name, tile.center(), side * 0.42)
+            hov = name == self._hover_name
+            prs = name == self._pressed_name
+            draw_t = tile.adjusted(2.5, 2.5, -2.5, -2.5) if prs else (tile.translated(0, -1.5) if hov else tile)
+            rad = draw_t.width() * 0.28
+            if hov:
+                halo = QColor(c1)
+                halo.setAlpha(68 if dark else 52)
+                p.setPen(Qt.NoPen)
+                p.setBrush(halo)
+                p.drawRoundedRect(draw_t.adjusted(-3.5, -2.5, 3.5, 4.5), rad + 3, rad + 3)
+            g = QLinearGradient(draw_t.topLeft(), draw_t.bottomLeft())
+            g.setColorAt(0.0, QColor(c1))
+            g.setColorAt(1.0, QColor(c2))
+            p.setPen(QPen(QColor(255, 255, 255, 95 if hov else 48), 1.0))
+            p.setBrush(g)
+            p.drawRoundedRect(draw_t, rad, rad)
+            # Subtle top glass sheen
+            clip = QPainterPath()
+            clip.addRoundedRect(draw_t, rad, rad)
+            p.save()
+            p.setClipPath(clip)
+            sheen = QLinearGradient(draw_t.topLeft(), QPointF(draw_t.left(), draw_t.center().y()))
+            sheen.setColorAt(0.0, QColor(255, 255, 255, 68 if hov else 48))
+            sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+            p.fillRect(QRectF(draw_t.left(), draw_t.top(), draw_t.width(), draw_t.height() * 0.5), sheen)
+            p.restore()
+            self._glyph(p, name, draw_t.center(), draw_t.width() * 0.42)
             p.setFont(label)
-            p.setPen(dim)
+            p.setPen(fg if hov else dim)
             p.drawText(QRectF(cx - col / 2 + 2, tile.bottom() + 4, col - 4, 16), Qt.AlignCenter,
                        QFontMetricsF(label).elidedText(text, Qt.ElideRight, col - 4))
 

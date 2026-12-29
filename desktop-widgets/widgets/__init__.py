@@ -30,6 +30,7 @@ REGISTRY = (
     ("processes", "processes", "ProcessesWidget"),
     ("network", "network", "NetworkWidget"),
     ("gpu", "gpu", "GpuWidget"),
+    ("battery", "battery", "BatteryWidget"),
     ("ping", "ping", "PingWidget"),
     ("volume", "volume", "VolumeWidget"),
     ("currency", "currency", "CurrencyWidget"),

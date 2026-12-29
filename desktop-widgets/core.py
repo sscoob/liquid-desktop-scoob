@@ -8,6 +8,7 @@ import ctypes
 import json
 import os
 import sys
+import threading
 from ctypes import wintypes as wt
 import time
 import traceback
@@ -153,6 +154,7 @@ def chip_width(label):
 
 class Config:
     def __init__(self):
+        self._lock = threading.Lock()
         try:
             with open(CONFIG_PATH, encoding="utf-8-sig") as f:  # -sig: Блокнот мог дописать BOM
                 self.data = json.load(f)
@@ -175,19 +177,27 @@ class Config:
         return self.data[name]
 
     def save(self):
-        # сначала во временный файл, потом подмена целиком: выключат свет посреди записи — старый файл цел
-        tmp = CONFIG_PATH + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, ensure_ascii=False, indent=2)
-        # файл в этот миг читает остров (или антивирус) — Windows не даёт его заменить. Раньше это роняло
-        # всю программу (редактор своей темы сохранял на каждое движение). Ждём и пробуем ещё раз.
-        for attempt in range(8):
+        # Atomic save under lock with a unique temp filename (prevents Windows Defender / thread .tmp PermissionError).
+        with self._lock:
+            payload = json.dumps(self.data, ensure_ascii=False, indent=2)
+            tmp = f"{CONFIG_PATH}.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}.tmp"
             try:
-                os.replace(tmp, CONFIG_PATH)
-                return
-            except PermissionError:
-                time.sleep(0.03 * (attempt + 1))
-        applog.line("настройки: config.json занят другой программой — сохраню при следующем изменении")
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(payload)
+                for attempt in range(8):
+                    try:
+                        os.replace(tmp, CONFIG_PATH)
+                        tmp = None
+                        return
+                    except PermissionError:
+                        time.sleep(0.03 * (attempt + 1))
+                applog.line("настройки: config.json занят другой программой — сохраню при следующем изменении")
+            finally:
+                if tmp and os.path.exists(tmp):
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
 
 
 config = Config()

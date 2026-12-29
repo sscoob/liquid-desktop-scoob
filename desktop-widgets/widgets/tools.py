@@ -8,7 +8,7 @@ import math
 import shutil
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QToolTip
 
 from core import DesktopWidget, config, grid
@@ -71,8 +71,10 @@ class ToolsWidget(DesktopWidget):
     def __init__(self, **kw):
         super().__init__(**kw)
         self.apply_shape()
+        self.setMouseTracking(True)
         self.buttons = {}
         self.pressed_key = None
+        self._hover_key = None
 
     # ---- что показывать ----
     def items(self):
@@ -120,13 +122,28 @@ class ToolsWidget(DesktopWidget):
                 return k
         return None
 
+    def mouseMoveEvent(self, event):
+        super().mouseMoveEvent(event)
+        hk = self.hit(event.position() / self.scale())
+        if hk != self._hover_key:
+            self._hover_key = hk
+            self.setCursor(Qt.PointingHandCursor if hk is not None else Qt.ArrowCursor)
+            self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if self._hover_key is not None:
+            self._hover_key = None
+            self.setCursor(Qt.ArrowCursor)
+            self.update()
+
     def click(self, pos):
         k = self.hit(pos)
         if k:
             self.pressed_key = k
             self.update()
             launch(k)
-            QTimer.singleShot(160, self._release)
+            QTimer.singleShot(160, self, self._release)
             return True
         return False
 
@@ -147,7 +164,10 @@ class ToolsWidget(DesktopWidget):
     # ---- рисование ----
     def paintEvent(self, event):
         super().paintEvent(event)  # стекло
-        p = QPainter(self)
+        key = (tuple(self.items()), self.shape(), self.pressed_key, self._hover_key)
+        self.paint_layer(key, self._content)
+
+    def _content(self, p):
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         r = QRectF(self.card()).adjusted(14, 12, -14, -10)
         dark = bool(self.dark)
@@ -163,7 +183,7 @@ class ToolsWidget(DesktopWidget):
         cols, rows = self.layout_grid()
         top = r.top() + 26
         cw, ch = r.width() / cols, (r.bottom() - top) / rows
-        side = min(cw - 22, ch - 30, 46)  # плитка — как у «Быстрых кнопок»
+        side = min(cw - 22, ch - 30, 46)
         label = QFont("Segoe UI")
         size = 11
         label.setPixelSize(size)
@@ -180,13 +200,21 @@ class ToolsWidget(DesktopWidget):
             tile = QRectF(cx - side / 2, cy, side, side)
             self.buttons[k] = tile.adjusted(-6, -4, 6, 18)
             text, full, c1, c2 = TOOLS[k][:4]
-            if k == self.pressed_key:  # нажатие — плитка чуть меньше
+            hov = k == self._hover_key
+            if k == self.pressed_key:
                 tile = tile.adjusted(side * 0.06, side * 0.06, -side * 0.06, -side * 0.06)
+            elif hov:
+                tile = tile.translated(0, -1.5)
+                halo = QColor(c1)
+                halo.setAlpha(68 if dark else 52)
+                p.setPen(Qt.NoPen)
+                p.setBrush(halo)
+                p.drawRoundedRect(tile.adjusted(-3, -2, 3, 4), side * 0.30, side * 0.30)
             pix = tile_pixmap(k, tile.width(), self.devicePixelRatioF())
             pad = tile.width() * 0.12
             p.drawPixmap(QPointF(tile.left() - pad, tile.top() - pad), pix)
             p.setFont(label)
-            p.setPen(dim)
+            p.setPen(fg if hov else dim)
             p.drawText(QRectF(cx - cw / 2 + 2, tile.bottom() + 3, cw - 4, 16), Qt.AlignCenter,
                        fm.elidedText(text, Qt.ElideRight, cw - 4))
         if not keys:
@@ -196,8 +224,7 @@ class ToolsWidget(DesktopWidget):
 
 
 # ---------- значки ----------
-# Как у «Быстрых кнопок»: плитка сплошного цвета со скруглением, на ней белый значок, подпись снизу.
-# Значки свои, нарисованы в квадрате 100×100; готовая плитка кэшируется (виджет перерисовывается часто).
+# Как у «Быстрых кнопок»: плитка с градиентом и верхним бликом, на ней белый значок, подпись снизу.
 
 _TILE_CACHE = {}
 
@@ -207,7 +234,7 @@ def tile_pixmap(k, side, dpr):
     pix = _TILE_CACHE.get(key)
     if pix is not None:
         return pix
-    pad = side * 0.12  # то же поле, что раньше (место под плитку в раскладке не меняется)
+    pad = side * 0.12
     full = side + 2 * pad
     pix = QPixmap(int(full * dpr), int(full * dpr))
     pix.setDevicePixelRatio(dpr)
@@ -216,12 +243,24 @@ def tile_pixmap(k, side, dpr):
     p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
     p.translate(pad, pad)
     p.scale(side / 100, side / 100)
-    c1 = QColor(TOOLS[k][2])
-    flat = QColor(c1)  # яркий, как плитки «Быстрых кнопок»
-    p.setPen(Qt.NoPen)
-    p.setBrush(flat)
-    p.drawRoundedRect(QRectF(0, 0, 100, 100), 28, 28)
-    _glyph100(p, k, flat.darker(135))
+    c1, c2 = QColor(TOOLS[k][2]), QColor(TOOLS[k][3])
+    clip = QPainterPath()
+    clip.addRoundedRect(QRectF(0, 0, 100, 100), 28, 28)
+    p.save()
+    p.setClipPath(clip)
+    g = QLinearGradient(0, 0, 0, 100)
+    g.setColorAt(0.0, c1)
+    g.setColorAt(1.0, c2)
+    p.fillRect(QRectF(0, 0, 100, 100), g)
+    sheen = QLinearGradient(0, 0, 0, 52)
+    sheen.setColorAt(0.0, QColor(255, 255, 255, 58))
+    sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+    p.fillRect(QRectF(0, 0, 100, 52), sheen)
+    p.restore()
+    p.setPen(QPen(QColor(255, 255, 255, 52), 2.0))
+    p.setBrush(Qt.NoBrush)
+    p.drawRoundedRect(QRectF(1, 1, 98, 98), 27, 27)
+    _glyph100(p, k, c2.darker(120))
     p.end()
     if len(_TILE_CACHE) > 200:
         _TILE_CACHE.clear()

@@ -294,12 +294,17 @@ def check_widgets(catalog):
     hs_w = catalog.instances["hoversage"]
     assert hs_w.isVisible() and affinity(hs_w) == 0
     check_hoversage(hs_w, providers)
+    main.QApplication.processEvents()
     check_v020_widgets(catalog)
+    main.QApplication.processEvents()
     check_v030_widgets(catalog)
+    main.QApplication.processEvents()
     check_v040_widgets(catalog)
+    main.QApplication.processEvents()
     check_media_rims()
     check_bitmap()
     check_counter_config()
+    hs_w = catalog.instances["hoversage"]
     hs_w.toggle_percent_mode()
     hs_w.toggle_show_collapsed()
     catalog.toggle(widgets.HoversageWidget)
@@ -592,6 +597,54 @@ def check_v040_widgets(catalog):
         assert not inst.grab().isNull()
         inst.deleteLater()
     w_clip.History.items = []
+
+    # 7. v0.7.0: Battery widget, Setup Export/Import (API-key strip + roundtrip), NOAA backoff, Round-4 widgets.
+    main.QApplication.processEvents()
+    assert "battery" in widgets.BY_KEY
+    from widgets import battery as w_bat, calc as w_calc, quick as w_quick, tools as w_tools, dice as w_dice
+    bat_w = w_bat.BatteryWidget()
+    for p_state in (
+        {"has_battery": True, "plugged": True, "charging": True, "percent": 76, "saver": False, "life_secs": None},
+        {"has_battery": True, "plugged": False, "charging": False, "percent": 42, "saver": True, "life_secs": 8100},
+        {"has_battery": False, "plugged": True, "charging": False, "percent": 100, "saver": False, "life_secs": None},
+    ):
+        bat_w.power = p_state
+        bat_w.history.append(p_state["percent"])
+        for sh in ("full", "ring"):
+            bat_w.set_shape(sh)
+            assert not bat_w.grab().isNull()
+    bat_w.deleteLater()
+    for cls in (w_calc.CalcWidget, w_quick.QuickWidget, w_tools.ToolsWidget, w_dice.DiceWidget):
+        inst = cls()
+        if cls is w_calc.CalcWidget:
+            for ch in ("4", "2", "+", "8", "="):
+                inst.calc.press(ch)
+            assert inst.calc.screen == "50"
+            assert not inst.grab().isNull()
+            assert inst.click(inst.screen_rect.center())
+        else:
+            assert not inst.grab().isNull()
+        inst.deleteLater()
+    # Backup payload strips secrets & validates cleanly
+    core.config.section("weather")["yandex_key"] = "SECRET_TEST_KEY"
+    payload = catalog.build_backup_payload()
+    assert payload["format"] == "liquid-desktop-scoob-backup"
+    assert "yandex_key" not in payload["widgets"].get("weather", {})
+    try:
+        catalog.apply_backup_payload({"format": "wrong"})
+        assert False, "expected ValueError"
+    except ValueError:
+        pass
+    assert catalog.apply_backup_payload(payload) is True
+    assert core.config.section("weather").get("yandex_key") == "SECRET_TEST_KEY"
+    core.config.section("weather").pop("yandex_key", None)
+    # NOAA exponential backoff
+    from widgets import weather as w_wx
+    w_wx._station_off, w_wx._station_fails = 0.0, 0
+    with patch.object(w_wx, "get_json", side_effect=TimeoutError("timeout")):
+        assert w_wx.fetch_station(14.6, 121.0) is None
+        assert w_wx._station_fails == 1 and w_wx._station_off > time.time() + 1500
+    w_wx._station_off, w_wx._station_fails = 0.0, 0
 
 
 def check_hoversage(w, providers):
@@ -1097,6 +1150,20 @@ def check_cluster(w):
             w.check_power()
         assert w.toast and w.toast["kind"] == "battery" and w.toast["state"] == "low"
         w.toast = None
+        # v0.7.0: Laptop Brightness HUD toast + interactive bar drag
+        w.brightness_val = 60
+        with patch.object(di_sense, "display_brightness", return_value=78), \
+                patch.dict(di.settings.data, brightness_toast=True):
+            w.check_brightness()
+        assert w.toast and w.toast["kind"] == "brightness" and w.toast["level"] == 78
+        assert settle(["toast", "clock"], False, False).save("island-brightness-toast.png")
+        assert "bright" in w.bars and "bright" in w.buttons
+        with patch.object(di_sense, "set_display_brightness", return_value=True) as set_br:
+            w.drag = "bright"
+            w.drag_to(w.bars["bright"].center())
+            w.drag = None
+            set_br.assert_called_once()
+        w.toast = None
     w.poll()
 
 
@@ -1119,10 +1186,10 @@ def check_release():
     assert repo in bugreport.build_url()
     assert not hasattr(bugreport, "support")
     import applog
-    assert "0.6.0" in bugreport.version() and applog._version(str(Path.cwd())).startswith("0.6.0 ")
-    assert "AppVersion=0.6.0 " in installer and "AppVerName=Liquid Desktop Scoob 0.6.0" in installer
-    assert '"version":"0.6.0"' in (ROOT / "tools/make_portable.ps1").read_text("utf-8")
-    assert "version-0.6.0-" in (ROOT / "README.md").read_text("utf-8")
+    assert "0.7.0" in bugreport.version() and applog._version(str(Path.cwd())).startswith("0.7.0 ")
+    assert "AppVersion=0.7.0 " in installer and "AppVerName=Liquid Desktop Scoob 0.7.0" in installer
+    assert '"version":"0.7.0"' in (ROOT / "tools/make_portable.ps1").read_text("utf-8")
+    assert "version-0.7.0-" in (ROOT / "README.md").read_text("utf-8")
     for shared in ("applog.py", "skins.py", "lang.py", "ipc.py", "lang_en.json", "lang_es.json", "lang_uk.json"):
         assert (ROOT / WIDGETS / shared).read_bytes() == (ROOT / ISLAND / shared).read_bytes(), f"out of sync: {shared}"
     assert mods.check_entry(json.loads((ROOT / "mods/index.json").read_text("utf-8"))["mods"][0])

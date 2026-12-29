@@ -24,7 +24,7 @@ QMAX = 16777215  # QWIDGETSIZE_MAX: снять старую фиксирован
 # цвета плиток в списке (верх, низ градиента)
 TILES = {"calls": ("#4CD964", "#1FA34A"), "notifications": ("#5AB8FF", "#2C7BEA"),
          "privacy": ("#FFA24C", "#F2742D"), "layout_toast": ("#8A6CFF", "#5B3FE0"),
-         "battery_toast": ("#34D399", "#059669"),
+         "battery_toast": ("#34D399", "#059669"), "brightness_toast": ("#FBBF24", "#D97706"),
          "hoversage_drop": ("#10E88A", "#059669"), "quota_alerts": ("#FB7185", "#E11D48"),
          "agents": ("#C084FC", "#5B3FD6"), "codex": ("#4B5263", "#262A36"), "antigravity": ("#5ED39B", "#22A06B")}
 
@@ -120,9 +120,24 @@ def g_battery(p, r, color):
     p.drawRoundedRect(body.adjusted(w * 0.08, h * 0.09, -w * 0.18, -h * 0.09), w * 0.03, w * 0.03)
 
 
+def g_sun(p, r, color):
+    """Sun emblem for brightness HUD tile."""
+    import math
+    c = r.center()
+    rad = r.width() * 0.17
+    p.setPen(Qt.NoPen)
+    p.setBrush(color)
+    p.drawEllipse(c, rad, rad)
+    p.setPen(QPen(color, r.width() * 0.075, Qt.SolidLine, Qt.RoundCap))
+    for i in range(8):
+        a = i * math.pi / 4
+        p.drawLine(QPointF(c.x() + math.cos(a) * rad * 1.48, c.y() + math.sin(a) * rad * 1.48),
+                   QPointF(c.x() + math.cos(a) * rad * 1.98, c.y() + math.sin(a) * rad * 1.98))
+
+
 GLYPHS = {"calls": g_phone, "notifications": g_bell, "privacy": g_mic, "layout_toast": g_keys,
-          "battery_toast": g_battery, "hoversage_drop": g_target, "quota_alerts": g_target,
-          "agents": g_spark, "codex": g_spark, "antigravity": g_spark}
+          "battery_toast": g_battery, "brightness_toast": g_sun, "hoversage_drop": g_target,
+          "quota_alerts": g_target, "agents": g_spark, "codex": g_spark, "antigravity": g_spark}
 
 
 def tile(key):
@@ -269,7 +284,7 @@ class IslandScene(Stage):
         p.setClipPath(edge)
         p.fillRect(QRectF(rect.left(), rect.top(), rect.width(), 6), QColor(0, 0, 0, 60) if dark else QColor(255, 255, 255, 120))
         p.restore()
-        if self.key in ("hoversage_drop", "quota_alerts", "battery_toast"):
+        if self.key in ("hoversage_drop", "quota_alerts", "battery_toast", "brightness_toast"):
             self._paint_hoversage_preview(p, rect, dark, isl)
             return
         sizes = _previews().get(self.key, {})
@@ -309,6 +324,30 @@ class IslandScene(Stage):
         opacity = (1.0 if self.shown else 0.4) * (1.0 if self.item_on else 0.45)
         p.save()
         p.setOpacity(opacity)
+        if self.key == "brightness_toast":
+            r = QRectF(rect.center().x() - 135, rect.center().y() - 22, 270, 38)
+            self.capsule(p, r, isl)
+            acc = QColor("#fbbf24")
+            g_sun(p, QRectF(r.left() + 10, r.center().y() - 12, 24, 24), acc)
+            bar = QRectF(r.left() + 44, r.center().y() - 3, r.width() - 100, 6)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 255, 255, 42) if isl else QColor(0, 0, 0, 30))
+            p.drawRoundedRect(bar, 3, 3)
+            g = QLinearGradient(bar.topLeft(), bar.topRight())
+            g.setColorAt(0, acc)
+            g.setColorAt(1, QColor("#fef3c7") if isl else QColor("#d97706"))
+            p.setBrush(g)
+            p.drawRoundedRect(QRectF(bar.left(), bar.top(), bar.width() * 0.78, bar.height()), 3, 3)
+            f2 = QFont("Bahnschrift SemiBold")
+            f2.setPixelSize(14)
+            p.setFont(f2)
+            p.setPen(fg)
+            p.drawText(QRectF(r.right() - 52, r.top(), 38, r.height()), Qt.AlignRight | Qt.AlignVCenter, "78%")
+            p.restore()
+            p.setFont(self.f_small)
+            p.setPen(cap)
+            p.drawText(QRectF(r.left(), r.bottom() + 14, r.width(), 18), Qt.AlignCenter, tr("Так выглядит на острове"))
+            return
         if self.key == "battery_toast":
             r = QRectF(rect.center().x() - 144, rect.center().y() - 22, 288, 38)
             self.capsule(p, r, isl)
@@ -449,6 +488,7 @@ class IslandPane(IslandPage):
                 ("privacy", tr("Микрофон"), tr("Точка, пока он пишет")),
                 ("layout_toast", tr("Раскладка"), tr("Когда меняешь язык ввода")),
                 ("battery_toast", tr("Батарея"), tr("Зарядка и низкий заряд")),
+                ("brightness_toast", tr("Яркость"), tr("Шкала яркости ноутбука")),
                 ("hoversage_drop", tr("AI-лимиты"), tr("Капля Hoversage справа")),
                 ("quota_alerts", tr("Сигналы лимитов"), tr("Когда AI близок к лимиту"))):
             sw = self.shows[key]

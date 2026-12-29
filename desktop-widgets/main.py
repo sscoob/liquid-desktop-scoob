@@ -43,9 +43,9 @@ from PySide6.QtCore import (QEasingCurve, QEvent, QObject, QPoint, QPointF, QPro
 from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetricsF, QGuiApplication, QIcon, QKeySequence,
                            QLinearGradient, QPainter, QImage, QPainterPath, QPen, QPixmap)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import (QAbstractButton, QApplication, QFrame, QGridLayout,
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QFileDialog, QFrame, QGridLayout,
                                QHBoxLayout, QInputDialog, QKeySequenceEdit, QLabel, QLineEdit,
-                               QMenu, QScrollArea, QSlider, QStackedWidget, QSystemTrayIcon, QVBoxLayout,
+                               QMenu, QMessageBox, QScrollArea, QSlider, QStackedWidget, QSystemTrayIcon, QVBoxLayout,
                                QWidget)
 
 import applog
@@ -1091,7 +1091,7 @@ GROUPS = (
                "stopwatch", "sun", "moon")),
     ("Музыка", ("player", "lyrics", "visualizer", "volume")),
     ("Погода", ("weather", "air")),
-    ("Система", ("system", "processes", "network", "gpu", "ping", "claude", "hoversage", "clipboard", "calc",
+    ("Система", ("system", "processes", "network", "gpu", "battery", "ping", "claude", "hoversage", "clipboard", "calc",
                  "currency", "quick", "tools")),
     ("Дела и здоровье", ("water", "habits", "todo", "notes", "focus", "breathe", "dice")),
     ("Фото и папки", ("photo", "gif", "folder")),
@@ -1920,6 +1920,19 @@ class Catalog(DesktopWidget):
         self.lang.changed.connect(self.set_lang)
         r = add(grid, r, tr("Язык"), self.lang, tr("Язык меняется перезапуском программы (пара секунд)."),
                 tr("Перезапуск — пара секунд"))
+        backup_row = QWidget()
+        bh = QHBoxLayout(backup_row)
+        bh.setContentsMargins(0, 0, 0, 0)
+        bh.setSpacing(6)
+        exp_btn = PillButton(tr("Экспорт…"))
+        exp_btn.clicked.connect(self.export_setup)
+        imp_btn = PillButton(tr("Импорт…"))
+        imp_btn.clicked.connect(self.import_setup)
+        bh.addWidget(exp_btn)
+        bh.addWidget(imp_btn)
+        r = add(grid, r, tr("Резервная копия"), backup_row,
+                tr("Сохранить или восстановить все настройки виджетов, тем, раскладок и острова одним JSON-файлом (личные API-ключи не включаются)."),
+                tr("Темы, раскладки, виджеты и остров одним файлом"))
         quit_btn = PillButton(tr("Выйти из программы"))
         quit_btn.clicked.connect(self.quit)
         r = add(grid, r, tr("Закрыть совсем"), quit_btn,
@@ -3387,6 +3400,114 @@ class Catalog(DesktopWidget):
             if switch.isChecked():
                 switch.toggle()
         self.refresh_counts()
+
+    def build_backup_payload(self):
+        """Return a share-safe JSON dict of both desktop-widgets and dynamic-island configs (API keys stripped)."""
+        import copy
+        w_cfg = copy.deepcopy(config.data)
+        wx = w_cfg.get("weather")
+        if isinstance(wx, dict):
+            for secret_key in ("yandex_key", "owm_key"):
+                wx.pop(secret_key, None)
+        i_dir = sections.island_dir()
+        i_cfg = sections.IslandConfig(i_dir).read() if i_dir else {}
+        return {
+            "format": "liquid-desktop-scoob-backup",
+            "version": "0.7.0",
+            "widgets": w_cfg,
+            "island": i_cfg if isinstance(i_cfg, dict) else {},
+        }
+
+    def apply_backup_payload(self, payload):
+        """Validate and apply an exported backup payload to both apps, keeping a pre-import .bak copy."""
+        import copy
+        if not isinstance(payload, dict) or payload.get("format") != "liquid-desktop-scoob-backup":
+            raise ValueError("Invalid backup format")
+        w_cfg = payload.get("widgets")
+        if not isinstance(w_cfg, dict):
+            raise ValueError("Missing widgets configuration")
+        # Keep local private API keys if present and not overwritten
+        old_wx = config.data.get("weather") if isinstance(config.data.get("weather"), dict) else {}
+        new_cfg = copy.deepcopy(w_cfg)
+        if isinstance(new_cfg.get("weather"), dict):
+            for secret_key in ("yandex_key", "owm_key"):
+                if secret_key in old_wx and secret_key not in new_cfg["weather"]:
+                    new_cfg["weather"][secret_key] = old_wx[secret_key]
+        # Atomic safety backup of existing config.json
+        cfg_path = os.path.join(ROOT, "config.json")
+        if os.path.isfile(cfg_path):
+            try:
+                with open(cfg_path, "rb") as src, open(cfg_path + ".pre-import.bak", "wb") as dst:
+                    dst.write(src.read())
+            except OSError:
+                pass
+        config.data.clear()
+        config.data.update(new_cfg)
+        config.save()
+        # Apply Dynamic Island config if included and island folder exists
+        i_cfg = payload.get("island")
+        i_dir = sections.island_dir()
+        if i_dir and isinstance(i_cfg, dict) and i_cfg:
+            ic = sections.IslandConfig(i_dir)
+            if ic.path:
+                tmp = ic.path + ".import.tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(i_cfg, f, ensure_ascii=False, indent=1)
+                sections.replace_retry(tmp, ic.path)
+        # Live-apply skin, hotkey, and visible widgets
+        app_cfg = config.section("app")
+        core.set_skin(app_cfg.get("skin", "liquid"))
+        self.apply_zen_hotkey()
+        want = {k for k, v in config.data.items() if isinstance(v, dict) and v.get("visible") and k != "catalog"}
+        self._bulk_switching = True
+        try:
+            for key, w in list(self.instances.items()):
+                if key not in want:
+                    w.close()
+            for key in want:
+                if key in self.instances:
+                    w = self.instances[key]
+                    w.cfg = config.section(key)
+                    w.apply_shape()
+                    w.restore_place()
+                    w.rebuild()
+                else:
+                    cls = self.widget_class(key)
+                    if cls is not None:
+                        try:
+                            self.spawn(cls)
+                        except Exception as err:
+                            applog.error("main.apply_backup_payload", err)
+                            self.instances.pop(key, None)
+        finally:
+            self._bulk_switching = False
+        self.apply_sort(animate=False)
+        self.refresh_counts()
+        return True
+
+    def export_setup(self):
+        default_name = os.path.join(os.path.expanduser("~"), "Desktop", "liquid-desktop-setup.json")
+        path, _ = QFileDialog.getSaveFileName(self, tr("Экспорт настроек"), default_name, "JSON (*.json)")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(self.build_backup_payload(), f, ensure_ascii=False, indent=2)
+            QMessageBox.information(self, "Liquid Desktop Scoob", tr("Настройки сохранены в {}").format(os.path.basename(path)))
+        except OSError as err:
+            QMessageBox.warning(self, "Liquid Desktop Scoob", tr("Не удалось сохранить: {}").format(err))
+
+    def import_setup(self):
+        path, _ = QFileDialog.getOpenFileName(self, tr("Импорт настроек"), os.path.expanduser("~"), "JSON (*.json)")
+        if not path:
+            return
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                payload = json.load(f)
+            self.apply_backup_payload(payload)
+            QMessageBox.information(self, "Liquid Desktop Scoob", tr("Настройки успешно импортированы."))
+        except Exception as err:
+            QMessageBox.warning(self, "Liquid Desktop Scoob", tr("Не удалось импортировать: {}").format(err))
 
     def quit(self):
         self.quitting = True

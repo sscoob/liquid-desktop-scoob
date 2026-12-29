@@ -194,6 +194,7 @@ TILES = {
     "air": ("#7DD3FC", "#2AA3C9"), "volume": ("#7C5CFF", "#4338CA"), "dice": ("#F87171", "#C92A3E"),
     "breathe": ("#2DD4BF", "#0E8F83"),
     "hoversage": ("#1E293B", "#0F172A"),
+    "battery": ("#34D399", "#059669"),
 }
 
 
@@ -542,6 +543,14 @@ def _tile_glyph(p, name):
         p.setPen(Qt.NoPen)
         p.setBrush(QColor("#EF4444"))
         p.drawEllipse(QPointF(50, 50), 10, 10)
+    elif name == "battery":  # батарея с молнией
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(white, 6))
+        p.drawRoundedRect(QRectF(18, 30, 56, 40), 10, 10)
+        p.setPen(Qt.NoPen)
+        p.setBrush(white)
+        p.drawRoundedRect(QRectF(78, 41, 8, 18), 4, 4)
+        p.drawRoundedRect(QRectF(26, 38, 32, 24), 5, 5)
 
 
 @lru_cache(maxsize=32)

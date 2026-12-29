@@ -88,23 +88,27 @@ def _metar_now(m):
 
 
 _station_off = 0.0  # до какого времени не спрашивать станции (сервер не отвечал)
+_station_fails = 0
 
 
 def fetch_station(lat, lon):
     """Реальные измерения ближайшей метеостанции — сводки METAR аэропортов (NOAA, без ключа).
     Модель (Open-Meteo) в горах ошибается на градусы; станция — то, что на самом деле. None — рядом нет или старая."""
-    global _station_off
-    # Сервер станций (NOAA) из части стран отвечает долго или не отвечает вовсе: погода ждала его по 10 с
-    # при каждом обновлении, а журнал копил одинаковые ошибки. Не ответил — 30 минут без станции (только модель).
+    global _station_off, _station_fails
+    # Exponential backoff when NOAA is unreachable from user's region (30m -> 60m -> 120m -> 240m)
     if time.time() < _station_off:
         return None
     try:
         reports = get_json("https://aviationweather.gov/api/data/metar", timeout=5, format="json", hours=3,
                            bbox=f"{lat - 0.8:.2f},{lon - 1.1:.2f},{lat + 0.8:.2f},{lon + 1.1:.2f}")
     except Exception as _err:
-        _station_off = time.time() + 30 * 60
-        applog.warn(f"погода: метеостанции (NOAA) не ответили ({type(_err).__name__}) — 30 мин только модель")
+        _station_fails = min(_station_fails + 1, 4)
+        wait_min = 30 * (2 ** (_station_fails - 1))
+        _station_off = time.time() + wait_min * 60
+        if _station_fails == 1:
+            applog.warn(f"погода: метеостанции (NOAA) не ответили ({type(_err).__name__}) — {wait_min} мин только модель")
         return None
+    _station_fails = 0
     now = time.time()
     best = None
     for m in reports or []:

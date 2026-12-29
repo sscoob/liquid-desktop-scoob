@@ -413,3 +413,65 @@ def power_status():
         "life_secs": life if 0 < life < 0xFFFFFFFF else None,
     }
 
+
+class _DISPLAY_BRIGHTNESS(ctypes.Structure):
+    _fields_ = [
+        ("DisplayPolicy", ctypes.c_ubyte),
+        ("ACBrightness", ctypes.c_ubyte),
+        ("DCBrightness", ctypes.c_ubyte),
+    ]
+
+
+_IOCTL_QUERY_BRIGHTNESS = 0x00230498
+_IOCTL_SET_BRIGHTNESS = 0x0023049C
+_INVALID_HANDLE = wt.HANDLE(-1).value
+_kernel32.CreateFileW.restype = wt.HANDLE
+_kernel32.CreateFileW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, ctypes.c_void_p, wt.DWORD, wt.DWORD, wt.HANDLE]
+_kernel32.DeviceIoControl.argtypes = [
+    wt.HANDLE, wt.DWORD, ctypes.c_void_p, wt.DWORD, ctypes.c_void_p, wt.DWORD,
+    ctypes.POINTER(wt.DWORD), ctypes.c_void_p,
+]
+_LCD_SUPPORTED = None
+
+
+def display_brightness():
+    """Laptop internal panel brightness 0..100 via Win32 \\\\.\\LCD IOCTL (~0.15ms), or None on desktops."""
+    global _LCD_SUPPORTED
+    if _LCD_SUPPORTED is False:
+        return None
+    h = _kernel32.CreateFileW(r"\\.\LCD", 0x80000000, 3, None, 3, 0, None)
+    if not h or h == _INVALID_HANDLE:
+        _LCD_SUPPORTED = False
+        return None
+    try:
+        out = _DISPLAY_BRIGHTNESS()
+        ret = wt.DWORD()
+        if not _kernel32.DeviceIoControl(h, _IOCTL_QUERY_BRIGHTNESS, None, 0,
+                                         ctypes.byref(out), ctypes.sizeof(out), ctypes.byref(ret), None):
+            _LCD_SUPPORTED = False
+            return None
+        _LCD_SUPPORTED = True
+        st = power_status()
+        val = out.ACBrightness if (st is None or st["plugged"]) else out.DCBrightness
+        return max(0, min(100, int(val)))
+    finally:
+        _kernel32.CloseHandle(h)
+
+
+def set_display_brightness(percent):
+    """Set laptop internal panel brightness 0..100 via Win32 \\\\.\\LCD IOCTL. Returns True on success."""
+    if _LCD_SUPPORTED is False:
+        return False
+    val = max(0, min(100, int(round(percent))))
+    h = _kernel32.CreateFileW(r"\\.\LCD", 0xC0000000, 3, None, 3, 0, None)
+    if not h or h == _INVALID_HANDLE:
+        return False
+    try:
+        inp = _DISPLAY_BRIGHTNESS(3, val, val)  # DISPLAYPOLICY_BOTH = 3
+        ret = wt.DWORD()
+        return bool(_kernel32.DeviceIoControl(h, _IOCTL_SET_BRIGHTNESS, ctypes.byref(inp), ctypes.sizeof(inp),
+                                              None, 0, ctypes.byref(ret), None))
+    finally:
+        _kernel32.CloseHandle(h)
+
+

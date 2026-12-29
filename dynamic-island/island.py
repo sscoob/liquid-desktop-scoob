@@ -120,8 +120,8 @@ SIZES = {("music", False): (236, H), ("music", True): (384, 156), ("music", "min
          ("clock", False): (116, H), ("clock", True): (262, H),
          ("newyear", False): (150, H), ("newyear", True): (384, 132)}  # «Всегда показывать»: время, наведи — и дата
 # короткие сообщения: ширина; не раскрываются
-TOASTS = {"volume": 270, "clip": 300, "caps": 196, "device": 290, "island": 260, "weather": 300, "layout": 196,
-          "quota": 360, "battery": 288, "shot": 340, "notif": 392}
+TOASTS = {"volume": 270, "brightness": 270, "clip": 300, "caps": 196, "device": 290, "island": 260,
+          "weather": 300, "layout": 196, "quota": 360, "battery": 288, "shot": 340, "notif": 392}
 TOAST_H = {"shot": 88, "notif": 68}     # скриншот — с крупным превью
 HANGUP = QColor("#ff3b30")      # красная «сбросить звонок»
 MIC, CAM = QColor("#ff9f0a"), QColor("#30d158")   # точки «микрофон / камера в работе», как на айфоне
@@ -344,6 +344,7 @@ class Island(QWidget):
         self.power_prev = None
         self.power_checked = 0.0
         self.power_warned = set()
+        self.brightness_val = sense.display_brightness()
         self._recovering = False
         QApplication.clipboard().dataChanged.connect(self.on_clip)
         Media.get().changed.connect(self.on_media)
@@ -863,6 +864,17 @@ class Island(QWidget):
             self.ripple(None, RED if urgent else ORANGE)
             break
 
+    def check_brightness(self):
+        """Laptop internal panel brightness HUD toast (0.15ms Win32 \\\\.\\LCD IOCTL)."""
+        val = sense.display_brightness()
+        if val is None:
+            self.brightness_val = None
+            return
+        prev = self.brightness_val
+        self.brightness_val = val
+        if prev is not None and val != prev and settings.get("brightness_toast", True) and not self.full_screen():
+            self.show_toast("brightness", 1.8, level=val)
+
     def check_power(self):
         """Laptop battery / charger liquid-glass toast (plugged in, unplugged, 20% & 10% alerts)."""
         now = time.monotonic()
@@ -1052,6 +1064,7 @@ class Island(QWidget):
         self.check_notes()
         self.check_hoversage()
         self.check_power()
+        self.check_brightness()
         if self.toast and self.toast["kind"] in ("shot", "notif") and self.hover:  # читают — не убирать
             self.toast["until"] = max(self.toast["until"], time.monotonic() + 1.0)
         if self.toast and time.monotonic() >= self.toast["until"]:
@@ -1626,6 +1639,13 @@ class Island(QWidget):
             self.audio.set(f)
             self.vol = self.audio.read()
             if self.toast and self.toast["kind"] == "volume":
+                self.toast["until"] = time.monotonic() + 1.8
+        elif self.drag == "bright":
+            pct = round(f * 100)
+            if sense.set_display_brightness(pct):
+                self.brightness_val = pct
+            if self.toast and self.toast["kind"] == "brightness":
+                self.toast["level"] = pct
                 self.toast["until"] = time.monotonic() + 1.8
         else:
             self.drag_value = f
@@ -2669,6 +2689,47 @@ class Island(QWidget):
             p.setPen(DIM if muted else FG)
             p.drawText(QRectF(r.right() - 52, r.top(), 38, r.height()), Qt.AlignRight | Qt.AlignVCenter,
                        "—" if muted else f"{round(level * 100)}")
+        elif kind == "brightness":  # Laptop display brightness liquid-glass toast (interactive bar)
+            pct = max(0, min(100, int(t.get("level", self.brightness_val or 0))))
+            level = pct / 100.0
+            sun_c = QColor("#fbbf24")
+            wash = QRadialGradient(QPointF(r.left() + 26, cy), r.width() * 0.48)
+            wash.setColorAt(0.0, with_alpha(sun_c, (0.14 + 0.16 * level) if DARK else 0.16))
+            wash.setColorAt(1.0, with_alpha(sun_c, 0.0))
+            p.fillRect(r, wash)
+            # Dynamic sun glyph (ray length grows smoothly with brightness)
+            sc = QPointF(r.left() + 22.0, cy)
+            p.setPen(Qt.NoPen)
+            p.setBrush(sun_c)
+            p.drawEllipse(sc, 4.2, 4.2)
+            p.setPen(QPen(sun_c, 1.6, Qt.SolidLine, Qt.RoundCap))
+            r_in, r_out = 6.2, 7.2 + 2.6 * level
+            for i in range(8):
+                a = i * math.pi / 4.0 + level * 0.35
+                p.drawLine(QPointF(sc.x() + math.cos(a) * r_in, sc.y() + math.sin(a) * r_in),
+                           QPointF(sc.x() + math.cos(a) * r_out, sc.y() + math.sin(a) * r_out))
+            bar = QRectF(r.left() + 46, cy - 3, r.width() - 46 - 56, 6)
+            self.buttons["bright"] = bar.adjusted(-6, -12, 6, 12)
+            self.bars["bright"] = bar
+            p.setPen(Qt.NoPen)
+            p.setBrush(soft(46))
+            p.drawRoundedRect(bar, 3, 3)
+            if level > 0:
+                done = QRectF(bar.left(), bar.top(), max(6.0, bar.width() * level), bar.height())
+                grad = QLinearGradient(done.topLeft(), done.topRight())
+                grad.setColorAt(0, sun_c)
+                grad.setColorAt(1, QColor("#fef3c7") if DARK else QColor("#d97706"))
+                p.setBrush(grad)
+                p.drawRoundedRect(done, 3, 3)
+                tip = QPointF(done.right() - 2.0, done.center().y())
+                tg = QRadialGradient(tip, 10.0)
+                tg.setColorAt(0.0, with_alpha(sun_c, 0.58))
+                tg.setColorAt(1.0, with_alpha(sun_c, 0.0))
+                p.setBrush(tg)
+                p.drawEllipse(tip, 10.0, 10.0)
+            p.setFont(font(14, "Bahnschrift SemiBold"))
+            p.setPen(FG)
+            p.drawText(QRectF(r.right() - 52, r.top(), 38, r.height()), Qt.AlignRight | Qt.AlignVCenter, f"{pct}%")
         elif kind == "clip":
             thumb = t.get("thumb")
             if thumb is not None:
